@@ -10,6 +10,8 @@ from pathlib import Path
 from threading import Lock
 from typing import Any
 
+from audit_log import append_audit_event
+
 _lock = Lock()
 _CONTROL_STATE_FILE = Path(os.getenv("CONTROL_STATE_FILE", "control_state.json"))
 _snapshot: dict[str, Any] = {
@@ -21,6 +23,7 @@ _snapshot: dict[str, Any] = {
     "trade_analysis": {"summary": {"totalTrades": 0, "netPnl": 0.0}, "recentTrades": []},
     "last_cycle": None,
     "last_fault": None,
+    "recovery": {"ready": False, "mode": "SAFE_MODE", "reason": "Startup reconciliation pending"},
     "control": {
         "status": "RUNNING",
         "entriesAllowed": True,
@@ -99,9 +102,11 @@ def read() -> dict[str, Any]:
 def add_log(level: str, message: str) -> None:
     with _lock:
         logs = _snapshot.setdefault("logs", [])
+        timestamp = _timestamp()
         logs.append(
             {
-                "id": f"{datetime.now(UTC).timestamp():.6f}",
+                "id": timestamp,
+                "timestamp_utc": timestamp,
                 "time": datetime.now(UTC).strftime("%H:%M:%S"),
                 "level": level,
                 "message": message,
@@ -127,6 +132,7 @@ def set_control(status: str, reason: str | None = None, source: str = "OPERATOR"
             "changedAt": _timestamp(),
         }
         try:
+            append_audit_event("control_change", updated)
             _persist_control(updated)
         except OSError:
             # If durable persistence fails, fail closed in this process even
@@ -151,6 +157,7 @@ def control_state() -> dict[str, Any]:
 
 
 def record_proposal(proposal: dict[str, Any]) -> None:
+    append_audit_event("proposal_decision", proposal)
     with _lock:
         proposals = _snapshot.setdefault("proposals", [])
         proposals.append(deepcopy(proposal))
@@ -159,6 +166,7 @@ def record_proposal(proposal: dict[str, Any]) -> None:
 
 
 def record_order(order: dict[str, Any]) -> None:
+    append_audit_event("order_summary", order)
     with _lock:
         orders = _snapshot.setdefault("orders", [])
         orders.append(deepcopy(order))
@@ -177,5 +185,6 @@ def record_cycle(cycle: dict[str, Any]) -> None:
 
 
 def record_fault(fault: dict[str, Any]) -> None:
+    append_audit_event("runtime_fault", fault)
     update(last_fault=deepcopy(fault))
     add_log("ERROR", str(fault.get("message", "Runtime fault")))

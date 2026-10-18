@@ -137,6 +137,7 @@ def test_place_order_respects_runtime_control(monkeypatch) -> None:
         order_check=lambda _: SimpleNamespace(retcode=0, comment="ok"),
         order_send=lambda _: SimpleNamespace(order=1, retcode=0, price=1.1, comment="ok", _asdict=fake_asdict),
         orders_get=list,
+        positions_get=lambda **_: [],
         symbol_info_tick=lambda _: SimpleNamespace(ask=1.1, bid=1.0995),
         last_error=lambda: "",
         account_info=lambda: SimpleNamespace(equity=1000, balance=1000, margin=100, margin_free=900, margin_level=1000),

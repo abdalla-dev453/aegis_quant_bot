@@ -51,10 +51,15 @@ async function apiRequest(
       signal: controller.signal,
     });
     const payload = await res.json().catch(() => ({}));
-    if (!res.ok)
-      throw new Error(
-        payload.detail ?? `API ${path} failed: HTTP ${res.status}`,
+    if (!res.ok) {
+      const detail = payload.detail;
+      const error = new Error(
+        typeof detail === "string" ? detail : detail ? JSON.stringify(detail) : `API ${path} failed: HTTP ${res.status}`,
       );
+      error.status = res.status;
+      error.payload = payload;
+      throw error;
+    }
     return payload;
   } finally {
     clearTimeout(timer);
@@ -88,6 +93,14 @@ export async function fetchAccount() {
     todaysPnl: num(d.todaysPnl),
     freeMargin: num(d.freeMargin),
     marginLevel: num(d.marginLevel),
+    login: String(d.login ?? ""),
+    server: String(d.server ?? ""),
+    currency: String(d.currency ?? ""),
+    leverage: Math.max(0, Math.trunc(num(d.leverage))),
+    tradeMode: num(d.tradeMode),
+    marginMode: num(d.marginMode),
+    tradeAllowed: Boolean(d.tradeAllowed),
+    expertAllowed: Boolean(d.expertAllowed),
   };
 }
 
@@ -99,9 +112,16 @@ export async function fetchRisk() {
     dailyLossCeilingPct: num(d.dailyLossCeilingPct, 4.0),
     marginUtilizedPct: num(d.marginUtilizedPct),
     openPositions: Math.max(0, Math.trunc(num(d.openPositions))),
+    maxPositionsPerSymbol: Math.max(0, Math.trunc(num(d.maxPositionsPerSymbol))),
+    maxSymbolRiskPct: num(d.maxSymbolRiskPct),
     tradesToday: Math.max(0, Math.trunc(num(d.tradesToday))),
     maxTradesPerDay: Math.max(0, Math.trunc(num(d.maxTradesPerDay))),
+    consecutiveLosses: Math.max(0, Math.trunc(num(d.consecutiveLosses))),
+    maxConsecutiveLosses: Math.max(0, Math.trunc(num(d.maxConsecutiveLosses))),
+    consecutiveLossHalted: Boolean(d.consecutiveLossHalted),
     peakDrawdownHalted: Boolean(d.peakDrawdownHalted),
+    dailyLossHalted: Boolean(d.dailyLossHalted),
+    weeklyLossHalted: Boolean(d.weeklyLossHalted),
     riskPerTradePct: d.riskPerTradePct != null ? num(d.riskPerTradePct) : null,
   };
 }
@@ -110,8 +130,23 @@ export function resetPeakDrawdownGuard() {
   return apiRequest("/api/risk/reset-peak-drawdown", { method: "POST" });
 }
 
+export function resetConsecutiveLossGuard(evidence) {
+  return apiRequest("/api/risk/reset-consecutive-losses", {
+    method: "POST",
+    body: { evidence },
+  });
+}
+
 export function closeBotPositions() {
   return apiRequest("/api/positions/close-all", { method: "POST", timeoutMs: 15000 });
+}
+
+export function flattenEntireAccount() {
+  return apiRequest("/api/account/flatten", {
+    method: "POST",
+    body: { confirmation: "CLOSE ENTIRE ACCOUNT" },
+    timeoutMs: 60000,
+  });
 }
 
 export async function fetchPerformance() {
@@ -222,6 +257,8 @@ export async function fetchSettings() {
       0,
       Math.trunc(num(d.maxConcurrentPositions)),
     ),
+    maxTickAgeSeconds: Math.max(1, Math.trunc(num(d.maxTickAgeSeconds, 60))),
+    minFreeDiskGb: Math.max(0.1, num(d.minFreeDiskGb, 5.0)),
     magicNumber: String(d.magicNumber ?? ""),
   };
 }
@@ -245,6 +282,27 @@ export async function fetchControl() {
     changedAt: String(d.changedAt ?? ""),
     revision: Number.isFinite(Number(d.revision)) ? Number(d.revision) : 0,
   };
+}
+
+export async function fetchRecovery() {
+  return apiGet("/api/recovery");
+}
+
+export async function fetchHealth() {
+  try {
+    return await apiGet("/api/health");
+  } catch (error) {
+    if (error.payload && typeof error.payload === "object") return error.payload;
+    throw error;
+  }
+}
+
+export function acknowledgeBrokerRecovery(evidence) {
+  return apiRequest("/api/recovery/acknowledge", {
+    method: "POST",
+    body: { evidence },
+    timeoutMs: 10000,
+  });
 }
 
 export async function setControl(status, reason) {

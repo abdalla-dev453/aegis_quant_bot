@@ -84,10 +84,14 @@ Attach `app.example.com`, then make the bridge `WEB_ORIGIN` match exactly. Trigg
 ## 5. Run MT5 on Windows
 
 1. Provision a supported, patched Windows VPS and install the broker's MT5 terminal. Use a dedicated demo account and log into it manually once.
-2. Install the Python service requirements in `lib/trading-engine` and configure its `.env.example`: expected account identity pins, `TRADING_MODE=paper`, private API bind address, protected API token, risk state paths, and broker-specific symbols.
+2. Install the Python service requirements in `lib/trading-engine` and configure its `.env.example`: expected login/server/trade mode/margin mode/currency/leverage and exact resolved symbol pins, `TRADING_MODE=paper`, private API bind address, protected API token, audit/risk/control state paths, and broker-specific risk limits.
 3. Start with `python main.py` from `lib/trading-engine`. Keep the API loopback/private behind an authenticated gateway if remote operator access is required. Never place `API_TOKEN` in a public Vite build variable.
-4. Verify `/api/health`, candle freshness, account identity, positions, logs, restart behavior, kill marker, and the reconciliation workflow while still in paper mode.
+4. Verify `/api/health`, candle and tick freshness, free disk on the filesystems holding the engine and durable state/log paths, account identity and permissions, exact resolved symbols, positions, hash-chained audit records, restart behavior, kill marker, full-account flatten action, and the reconciliation workflow while still in paper mode.
 5. Keep all standalone MQL5 EAs detached and bridge signal execution disabled. Do not run two Python processes against the same account/magic number.
+
+For Windows auto-start, run [`../deploy/windows/Install-AegisRecovery.ps1`](../deploy/windows/Install-AegisRecovery.ps1) from an elevated PowerShell session under the dedicated trading user. It registers MT5 in that user's logon session with a 30-second delay and configures NSSM to restart Python after exit. The bot waits for MT5 and holds entries in SAFE_MODE until recovery checks pass. Do not run the interactive MT5 terminal as `SYSTEM`.
+
+After installation, perform demo drills: terminate Python, restart MT5, reboot Windows, briefly interrupt network access, and trigger a rejected order. Confirm entries remain paused after restart, broker positions/orders reconcile, risk counters survive, a signal cannot submit twice, and position management resumes when connectivity returns. The bot reports low disk and stale tick health but does not restart MT5 after broker disconnects or send external alerts; configure those on the target VPS.
 
 A Linux web service is not a substitute for Windows MT5 terminal IPC. Use
 [`PRE_DEPLOYMENT_RELEASE_PLAN.md`](PRE_DEPLOYMENT_RELEASE_PLAN.md) for the full

@@ -29,12 +29,14 @@ except ImportError:  # pragma: no cover - Linux/test environment only.
     mt5 = cast(Any, None)
 
 from config import EXECUTION, RISK, SYMBOL_CORRELATIONS
+from audit_log import append_audit_event
 from data_provider import (
     ensure_connected,
     get_account_equity,
     get_open_positions,
     mt5_operation_lock,
     mt5_serialized,
+    validate_live_account_profile,
 )
 from metrics import ORDERS_PLACED
 from runtime_state import add_log, control_state, set_control
@@ -51,20 +53,31 @@ def require_mt5_runtime() -> None:
         )
 
 
-def close_bot_positions() -> dict[str, list[dict[str, str]] | list[str]]:
-    """Close positions managed by this bot and report individual failures."""
+def close_bot_positions(magic: int | None = RISK.magic_number) -> dict[str, list[dict[str, str]] | list[str]]:
+    """Close matching positions; magic=None explicitly targets the whole account."""
     require_mt5_runtime()
     ensure_connected()
+    if EXECUTION.live_orders_enabled:
+        validate_live_account_profile()
     closed: list[str] = []
     failed: list[dict[str, str]] = []
 
     with mt5_operation_lock():
-        positions = get_open_positions(magic=RISK.magic_number)
+        positions = mt5.positions_get()
+        if positions is None:
+            error = f"positions_get failed: {mt5.last_error()}"
+            append_audit_event("account_flatten_blocked", {"error": error, "scope": "account" if magic is None else "bot"})
+            return {"closed": closed, "failed": [{"ticket": "unknown", "error": error}]}
+        positions = list(positions)
+        if magic is not None:
+            positions = [position for position in positions if getattr(position, "magic", None) == magic]
         for position in positions:
             ticket = str(position.ticket)
             tick = mt5.symbol_info_tick(position.symbol)
             if tick is None:
-                failed.append({"ticket": ticket, "error": f"No price available for {position.symbol}"})
+                error = f"No price available for {position.symbol}"
+                append_audit_event("position_close_blocked", {"ticket": ticket, "symbol": position.symbol, "error": error})
+                failed.append({"ticket": ticket, "error": error})
                 continue
 
             is_buy = position.type == mt5.POSITION_TYPE_BUY
@@ -77,13 +90,52 @@ def close_bot_positions() -> dict[str, list[dict[str, str]] | list[str]]:
                 "price": tick.bid if is_buy else tick.ask,
                 "deviation": max(int(RISK.deviation_points), 20),
                 "magic": RISK.magic_number,
-                "comment": "Aegis operator close-all",
+                "comment": "Aegis account flatten" if magic is None else "Aegis operator close-all",
                 "type_time": mt5.ORDER_TIME_GTC,
                 "type_filling": _resolve_filling_mode(position.symbol),
             }
-            result = mt5.order_send(request)
+            audit_problem: str | None = None
+            try:
+                append_audit_event("close_order_request", request)
+            except OSError as exc:
+                audit_problem = f"Close request audit failed; close was still attempted: {exc}"
+                try:
+                    set_control("PAUSED", reason=audit_problem, source="AUDIT_FAILURE")
+                except OSError:
+                    logger.critical("Could not persist pause after close audit failure", exc_info=True)
+            try:
+                result = mt5.order_send(request)
+            except Exception as exc:
+                reason = f"Close outcome is ambiguous for position {ticket}; reconcile broker history: {exc}"
+                try:
+                    append_audit_event("close_order_response", {"ticket": ticket, "outcome": "exception", "error": str(exc)[:500]})
+                except OSError:
+                    logger.critical("Could not journal ambiguous close exception", exc_info=True)
+                set_control("PAUSED", reason=reason, source="CLOSE_RECONCILIATION")
+                failed.append({"ticket": ticket, "error": reason})
+                continue
+            try:
+                append_audit_event("close_order_response", {
+                    "ticket": ticket,
+                    "retcode": getattr(result, "retcode", None),
+                    "order": getattr(result, "order", None),
+                    "deal": getattr(result, "deal", None),
+                    "volume": getattr(result, "volume", None),
+                    "price": getattr(result, "price", None),
+                    "comment": getattr(result, "comment", None),
+                    "last_error": None if result is not None else str(mt5.last_error()),
+                })
+            except OSError as exc:
+                reason = f"Close response could not be journaled for position {ticket}; reconcile broker history: {exc}"
+                audit_problem = "; ".join(filter(None, (audit_problem, reason)))
+                try:
+                    set_control("PAUSED", reason=reason, source="AUDIT_FAILURE")
+                except OSError:
+                    logger.critical("Could not persist pause after close response audit failure", exc_info=True)
             if result is not None and result.retcode == mt5.TRADE_RETCODE_DONE:
                 closed.append(ticket)
+                if audit_problem:
+                    failed.append({"ticket": ticket, "error": f"Closed, but audit evidence is incomplete: {audit_problem}"})
             else:
                 detail = result.comment if result is not None else str(mt5.last_error())
                 if result is not None and result.retcode == mt5.TRADE_RETCODE_DONE_PARTIAL:
@@ -95,9 +147,64 @@ def close_bot_positions() -> dict[str, list[dict[str, str]] | list[str]]:
                     set_control("PAUSED", reason=reason, source="PARTIAL_CLOSE_RECOVERY")
                     add_log("ERROR", reason)
                     detail = f"{detail}; {reason}"
-                failed.append({"ticket": ticket, "error": detail or "Broker rejected close request"})
+                failed.append({"ticket": ticket, "error": "; ".join(filter(None, (detail, audit_problem))) or "Broker rejected close request"})
 
     return {"closed": closed, "failed": failed}
+
+
+def cancel_account_pending_orders() -> dict[str, list[str] | list[dict[str, str]]]:
+    """Cancel all pending account orders as part of an explicit account flatten."""
+    require_mt5_runtime()
+    ensure_connected()
+    if EXECUTION.live_orders_enabled:
+        validate_live_account_profile()
+    cancelled: list[str] = []
+    failed: list[dict[str, str]] = []
+    with mt5_operation_lock():
+        orders = mt5.orders_get()
+        if orders is None:
+            return {"cancelled": cancelled, "failed": [{"ticket": "unknown", "error": str(mt5.last_error())}]}
+        for order in orders:
+            ticket = str(order.ticket)
+            request = {"action": mt5.TRADE_ACTION_REMOVE, "order": order.ticket, "comment": "Aegis account flatten"}
+            audit_problem: str | None = None
+            try:
+                append_audit_event("pending_cancel_request", request)
+            except OSError as exc:
+                audit_problem = f"Cancellation request audit failed: {exc}"
+                logger.critical("Pending cancellation audit failed; cancellation will still be attempted")
+            try:
+                result = mt5.order_send(request)
+            except Exception as exc:
+                failed.append({"ticket": ticket, "error": f"Ambiguous cancellation outcome: {exc}"})
+                continue
+            try:
+                append_audit_event("pending_cancel_response", {
+                    "ticket": ticket,
+                    "retcode": getattr(result, "retcode", None),
+                    "comment": getattr(result, "comment", None),
+                })
+            except OSError as exc:
+                audit_problem = "; ".join(filter(None, (audit_problem, f"Cancellation response audit failed: {exc}")))
+                logger.critical("Pending cancellation response audit failed for ticket %s", ticket)
+            if result is not None and result.retcode == mt5.TRADE_RETCODE_DONE:
+                cancelled.append(ticket)
+                if audit_problem:
+                    failed.append({"ticket": ticket, "error": f"Cancelled, but audit evidence is incomplete: {audit_problem}"})
+            else:
+                failed.append({"ticket": ticket, "error": "; ".join(filter(None, (getattr(result, "comment", "") or str(mt5.last_error()), audit_problem)))})
+    return {"cancelled": cancelled, "failed": failed}
+
+
+def flatten_account_exposure() -> dict[str, Any]:
+    """Cancel account pending orders, then close every open account position."""
+    pending = cancel_account_pending_orders()
+    positions = close_bot_positions(magic=None)
+    return {
+        "cancelled_orders": pending["cancelled"],
+        "pending_failures": pending["failed"],
+        **positions,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -340,6 +447,11 @@ _week_start_date: datetime.date | None = None
 _weekly_halted = False
 _consecutive_losses = 0
 _consecutive_loss_halted = False
+_processed_closed_positions: set[int] = set()
+_deal_history_cursor: datetime.datetime | None = None
+_deal_sync_lock = threading.Lock()
+_last_deal_sync_monotonic = 0.0
+_last_deal_cursor_persist_monotonic = 0.0
 _RISK_STATE_FILE = Path(os.getenv("RISK_STATE_FILE", "risk_guard_state.json"))
 _KILL_SWITCH_FILE = Path(os.getenv("KILL_SWITCH_FILE", "emergency.kill"))
 _INTENT_STATE_FILE = Path(os.getenv("EXECUTION_INTENT_FILE", "execution_intents.json"))
@@ -450,6 +562,8 @@ def _persist_risk_state() -> None:
             "weekly_halted": _weekly_halted,
             "consecutive_losses": _consecutive_losses,
             "consecutive_loss_halted": _consecutive_loss_halted,
+            "processed_closed_positions": sorted(_processed_closed_positions),
+            "deal_history_cursor": _deal_history_cursor.isoformat() if _deal_history_cursor else None,
         }
         temporary_file = _RISK_STATE_FILE.with_suffix(_RISK_STATE_FILE.suffix + ".tmp")
         temporary_file.parent.mkdir(parents=True, exist_ok=True)
@@ -466,6 +580,7 @@ def _restore_risk_state() -> None:
     global _trades_today_date, _trades_today, _peak_equity, _peak_equity_halted
     global _week_start_date, _week_start_equity, _weekly_halted
     global _consecutive_losses, _consecutive_loss_halted
+    global _processed_closed_positions, _deal_history_cursor
     if not _RISK_STATE_FILE.exists():
         return
     try:
@@ -483,6 +598,11 @@ def _restore_risk_state() -> None:
         _weekly_halted = bool(state.get("weekly_halted", False))
         _consecutive_losses = int(state.get("consecutive_losses", 0))
         _consecutive_loss_halted = bool(state.get("consecutive_loss_halted", False))
+        _processed_closed_positions = {
+            int(position_id) for position_id in state.get("processed_closed_positions", [])
+        }
+        cursor = state.get("deal_history_cursor")
+        _deal_history_cursor = datetime.datetime.fromisoformat(cursor) if cursor else None
         if _trades_today < 0 or (_day_start_equity is not None and _day_start_equity <= 0):
             raise ValueError("invalid persisted risk values")
     except Exception as exc:
@@ -625,10 +745,11 @@ def risk_guard_status() -> dict[str, float | bool | int]:
         peak = _peak_equity if _peak_equity is not None else equity
         peak_drawdown = (peak - equity) / peak * 100.0 if peak > 0 else 0.0
         return {
-            "peakDrawdownPct": max(0.0, peak_drawdown),
-            "peakDrawdownHalted": _peak_equity_halted,
-            "tradesToday": _trades_today,
+            "dailyLossHalted": _trading_halted_today,
             "weeklyLossHalted": _weekly_halted,
+            "peakDrawdownHalted": _peak_equity_halted,
+            "peakDrawdownPct": max(0.0, peak_drawdown),
+            "tradesToday": _trades_today,
             "weekStartEquity": _week_start_equity or 0.0,
             "consecutiveLosses": _consecutive_losses,
             "consecutiveLossHalted": _consecutive_loss_halted,
@@ -642,30 +763,123 @@ def check_consecutive_loss_guard() -> bool:
         return _consecutive_loss_halted or _consecutive_losses >= max_losses
 
 
-def record_trade_outcome(pnl: float) -> None:
-    """Update consecutive loss counter upon closed trade outcome."""
+def _apply_trade_outcome_locked(pnl: float) -> None:
     global _consecutive_losses, _consecutive_loss_halted
     max_losses = getattr(RISK, "max_consecutive_losses", 5)
+    if pnl < 0:
+        _consecutive_losses += 1
+        if _consecutive_losses >= max_losses:
+            _consecutive_loss_halted = True
+            logger.error(
+                "Consecutive loss limit reached (%d). Entry halted pending operator review.",
+                _consecutive_losses,
+            )
+            add_log("WARN", f"Consecutive loss limit ({_consecutive_losses}) hit; entries halted")
+    elif pnl > 0:
+        _consecutive_losses = 0
+        # Once tripped, require the evidence-backed operator reset endpoint.
+
+
+def record_trade_outcome(pnl: float) -> None:
+    """Update and persist the consecutive-loss counter for a completed trade."""
     with _daily_guard_lock:
-        if pnl < 0:
-            _consecutive_losses += 1
-            if _consecutive_losses >= max_losses:
-                _consecutive_loss_halted = True
-                logger.error(
-                    "Consecutive loss limit reached (%d). Entry halted pending operator review.",
-                    _consecutive_losses,
-                )
-                add_log("WARN", f"Consecutive loss limit ({_consecutive_losses}) hit; entries halted")
-        elif pnl > 0:
-            _consecutive_losses = 0
-            _consecutive_loss_halted = False
+        _apply_trade_outcome_locked(pnl)
         _persist_risk_state()
 
 
-def reset_consecutive_loss_guard() -> None:
-    """Reset the consecutive loss circuit breaker after manual operator review."""
+def sync_closed_trade_outcomes() -> int:
+    """Reconcile completed managed positions from MT5 history exactly once.
+
+    Partial close deals are accumulated from position history and only counted
+    after the position identifier is absent from the account's open positions.
+    The position id and resulting counter are persisted together for restart
+    idempotency.
+    """
+    global _deal_history_cursor, _last_deal_sync_monotonic, _last_deal_cursor_persist_monotonic
+    require_mt5_runtime()
+    ensure_connected()
+    monotonic_now = time.monotonic()
+    if monotonic_now - _last_deal_sync_monotonic < 15.0:
+        return 0
+    if not _deal_sync_lock.acquire(blocking=False):
+        return 0
+    try:
+        now = datetime.datetime.now(datetime.UTC)
+        with mt5_operation_lock():
+            start = _deal_history_cursor or (now - datetime.timedelta(days=90))
+            # Re-read a short overlap to handle delayed broker history updates.
+            start = max(datetime.datetime(1970, 1, 1, tzinfo=datetime.UTC), start - datetime.timedelta(days=2))
+            deals = mt5.history_deals_get(start, now)
+            if deals is None:
+                raise OrderError(f"MT5 deal history unavailable: {mt5.last_error()}")
+            all_positions = get_open_positions()
+            open_identifiers = {
+                int(getattr(position, "identifier", position.ticket)) for position in all_positions
+            }
+
+            close_by_position: dict[int, list[Any]] = {}
+            close_entries = {
+                getattr(mt5, "DEAL_ENTRY_OUT", 1),
+                getattr(mt5, "DEAL_ENTRY_OUT_BY", 3),
+                getattr(mt5, "DEAL_ENTRY_INOUT", 2),
+            }
+            for deal in deals:
+                if getattr(deal, "magic", None) != RISK.magic_number:
+                    continue
+                if getattr(deal, "entry", None) not in close_entries:
+                    continue
+                position_id = int(getattr(deal, "position_id", 0) or 0)
+                if position_id:
+                    close_by_position.setdefault(position_id, []).append(deal)
+
+            completed: list[tuple[int, float, int]] = []
+            for position_id, close_deals in close_by_position.items():
+                if position_id in open_identifiers or position_id in _processed_closed_positions:
+                    continue
+                position_deals = mt5.history_deals_get(position=position_id)
+                if position_deals is None:
+                    raise OrderError(f"MT5 position history unavailable for position {position_id}")
+                net_pnl = sum(
+                    float(getattr(deal, "profit", 0.0) or 0.0)
+                    + float(getattr(deal, "commission", 0.0) or 0.0)
+                    + float(getattr(deal, "swap", 0.0) or 0.0)
+                    + float(getattr(deal, "fee", 0.0) or 0.0)
+                    for deal in position_deals
+                )
+                final_time = max(int(getattr(deal, "time_msc", 0) or 0) for deal in close_deals)
+                completed.append((position_id, net_pnl, final_time))
+
+        processed = 0
+        for position_id, pnl, closed_at_msc in sorted(completed, key=lambda row: row[2]):
+            with _daily_guard_lock:
+                if position_id in _processed_closed_positions:
+                    continue
+                append_audit_event("position_closed", {
+                    "position_id": position_id,
+                    "net_pnl": pnl,
+                    "closed_at_msc": closed_at_msc,
+                })
+                _processed_closed_positions.add(position_id)
+                _apply_trade_outcome_locked(pnl)
+                _persist_risk_state()
+                processed += 1
+
+        with _daily_guard_lock:
+            _deal_history_cursor = now
+            _last_deal_sync_monotonic = monotonic_now
+            if processed or monotonic_now - _last_deal_cursor_persist_monotonic >= 60.0:
+                _persist_risk_state()
+                _last_deal_cursor_persist_monotonic = monotonic_now
+        return processed
+    finally:
+        _deal_sync_lock.release()
+
+
+def reset_consecutive_loss_guard(evidence: str = "manual operator review") -> None:
+    """Reset the loss circuit breaker and retain the operator's evidence reference."""
     global _consecutive_losses, _consecutive_loss_halted
     with _daily_guard_lock:
+        append_audit_event("consecutive_loss_guard_reset", {"evidence": evidence[:500]})
         _consecutive_losses = 0
         _consecutive_loss_halted = False
         _persist_risk_state()
@@ -749,7 +963,9 @@ def calculate_lot_size(
     risk_amount = equity * (RISK.risk_per_trade_pct / 100.0)
 
     sl_distance_ticks = sl_distance_price / sym.tick_size
-    value_per_lot = sl_distance_ticks * sym.tick_value
+    stop_loss_value_per_lot = sl_distance_ticks * sym.tick_value
+    entry_slippage_value_per_lot = RISK.deviation_points * sym.info.point / sym.tick_size * sym.tick_value
+    value_per_lot = stop_loss_value_per_lot + 2 * float(getattr(RISK, "commission_per_lot_per_side", 0.0)) + entry_slippage_value_per_lot
 
     if value_per_lot <= 0:
         raise OrderError(f"Computed non-positive value_per_lot for {symbol}")
@@ -847,6 +1063,7 @@ def _managed_open_risk(positions: list[Any], pending_orders: list[Any]) -> float
         if entry <= 0:
             raise OrderError(f"Managed open exposure for {symbol} has no valid price")
         risk += abs(entry - stop) / info.tick_size * info.tick_value * volume
+        risk += float(getattr(RISK, "commission_per_lot_per_side", 0.0)) * volume
     return risk
 
 
@@ -934,16 +1151,34 @@ def place_order(
         return None
 
     # Keep the cap global across this bot's symbols, matching the configured risk limit.
-    open_positions = get_open_positions(magic=RISK.magic_number)
-    pending_orders = list(mt5.orders_get() or [])
+    position_rows = mt5.positions_get()
+    if position_rows is None:
+        logger.error("positions_get failed; blocking entry because current exposure is unknown: %s", mt5.last_error())
+        return None
+    account_positions = list(position_rows)
+    open_positions = [position for position in account_positions if getattr(position, "magic", None) == RISK.magic_number]
+    pending_rows = mt5.orders_get()
+    if pending_rows is None:
+        logger.error("orders_get failed; blocking entry because pending exposure is unknown: %s", mt5.last_error())
+        return None
+    pending_orders = list(pending_rows)
     managed_pending = [order for order in pending_orders if getattr(order, "magic", RISK.magic_number) == RISK.magic_number]
-    account_positions = get_open_positions()
     exposure_count = len(open_positions) + len(managed_pending)
     if exposure_count >= RISK.max_concurrent_positions:
         logger.info(
             "Skipping %s %s: max concurrent exposure reached (%d/%d; positions=%d pending=%d)",
             symbol, direction.value, exposure_count, RISK.max_concurrent_positions,
             len(open_positions), len(managed_pending),
+        )
+        return None
+    symbol_positions = [position for position in account_positions if str(position.symbol) == symbol]
+    symbol_pending = [order for order in pending_orders if str(getattr(order, "symbol", "")) == symbol]
+    symbol_exposure_count = len(symbol_positions) + len(symbol_pending)
+    max_positions_per_symbol = getattr(RISK, "max_positions_per_symbol", 1)
+    if symbol_exposure_count >= max_positions_per_symbol:
+        logger.info(
+            "Skipping %s %s: symbol exposure count reached (%d/%d)",
+            symbol, direction.value, symbol_exposure_count, max_positions_per_symbol,
         )
         return None
     if is_correlated_exposure_blocked(symbol, direction, open_positions):
@@ -1022,7 +1257,11 @@ def place_order(
         logger.error("Aggregate-risk check blocked %s: %s", symbol, exc)
         return None
     account_equity = get_account_equity()
-    proposed_risk = abs(entry_price - sl) / sym.tick_size * sym.tick_value * lots
+    proposed_risk = (
+        abs(entry_price - sl) / sym.tick_size * sym.tick_value * lots
+        + 2 * float(getattr(RISK, "commission_per_lot_per_side", 0.0)) * lots
+        + RISK.deviation_points / sym.tick_size * sym.info.point * sym.tick_value * lots
+    )
     aggregate_limit = account_equity * RISK.max_aggregate_risk_pct / 100.0
     if total_open_risk + proposed_risk > aggregate_limit:
         logger.warning(
@@ -1030,11 +1269,28 @@ def place_order(
             symbol, direction.value, total_open_risk, proposed_risk, aggregate_limit,
         )
         return None
+    try:
+        symbol_open_risk = _managed_open_risk(symbol_positions, symbol_pending)
+    except OrderError as exc:
+        logger.error("Per-symbol risk check blocked %s: %s", symbol, exc)
+        return None
+    symbol_risk_cap_pct = getattr(RISK, "max_symbol_risk_pct", None)
+    if symbol_risk_cap_pct is None:
+        symbol_risk_cap_pct = getattr(RISK, "max_aggregate_risk_pct", None)
+    if symbol_risk_cap_pct is None:
+        symbol_risk_cap_pct = getattr(RISK, "risk_per_trade_pct", 1.0)
+    symbol_limit = account_equity * symbol_risk_cap_pct / 100.0
+    if symbol_open_risk + proposed_risk > symbol_limit:
+        logger.warning(
+            "Skipping %s %s: symbol stop risk %.2f + proposed %.2f exceeds cap %.2f",
+            symbol, direction.value, symbol_open_risk, proposed_risk, symbol_limit,
+        )
+        return None
 
     try:
         from data_provider import validate_symbol_trade_constraints
 
-        validate_symbol_trade_constraints(symbol, entry_price, sl, tp)
+        validate_symbol_trade_constraints(symbol, entry_price, sl, tp, direction.value)
     except Exception as exc:  # noqa: BLE001 - pragma: no cover - live MT5 broker guard
         logger.warning("Broker validation blocked %s %s: %s", symbol, direction.value, exc)
         return None
@@ -1049,7 +1305,10 @@ def place_order(
         "price": entry_price,
         "sl": sl,
         "tp": tp,
-        "deviation": max(int(RISK.deviation_points), 20),  # broker-safe minimum tolerance
+        # MT5 deviation is an upper slippage tolerance in points.  Preserve
+        # the operator's configured cap exactly; silently increasing it can
+        # authorize a worse fill than the approved risk profile allows.
+        "deviation": int(RISK.deviation_points),
         "magic": RISK.magic_number,
         "comment": "ai-proposal-bot",
         "type_time": mt5.ORDER_TIME_GTC,
@@ -1060,6 +1319,19 @@ def place_order(
     # be known by the trade server at this instant. A successful check still
     # does not replace the retcode validation after order_send.
     check = mt5.order_check(request)
+    try:
+        append_audit_event("broker_order_check", {
+            "symbol": symbol,
+            "direction": direction.value,
+            "request": request,
+            "retcode": getattr(check, "retcode", None),
+            "comment": getattr(check, "comment", None),
+            "last_error": None if check is not None else str(mt5.last_error()),
+        })
+    except OSError as exc:
+        set_control("PAUSED", reason=f"Order check audit failed; live order blocked: {exc}", source="AUDIT_FAILURE")
+        logger.critical("Order blocked because broker preflight result could not be journaled", exc_info=True)
+        return None
     acceptable_check_codes = {0, getattr(mt5, "TRADE_RETCODE_DONE", 0)}
     if check is None or getattr(check, "retcode", None) not in acceptable_check_codes:
         reason = getattr(check, "comment", "") or str(mt5.last_error())
@@ -1106,8 +1378,30 @@ def place_order(
         return None
 
     try:
+        append_audit_event("market_order_request", {
+            "signal_id": signal_id,
+            "request": request,
+            "expected_entry": entry_price,
+            "expected_risk_cash": proposed_risk,
+            "spread_points": spread_points,
+        })
+    except OSError as exc:
+        _update_execution_intent(signal_id, "REJECTED", reason="audit journal unavailable")
+        set_control("PAUSED", reason=f"Audit journal unavailable; order was not sent: {exc}", source="AUDIT_FAILURE")
+        logger.critical("Live order blocked because request audit could not be persisted", exc_info=True)
+        return None
+
+    try:
         result = mt5.order_send(request)
     except Exception as exc:  # an exception leaves broker acceptance ambiguous
+        try:
+            append_audit_event("market_order_response", {
+                "signal_id": signal_id,
+                "outcome": "exception",
+                "error": str(exc)[:500],
+            })
+        except OSError:
+            logger.critical("Could not journal ambiguous order exception", exc_info=True)
         _update_execution_intent(signal_id, "UNKNOWN", broker_error=str(exc)[:500])
         reason = f"Order outcome for signal {signal_id} is unknown after MT5 exception; reconcile broker history"
         set_control("PAUSED", reason=reason, source="INTENT_RECONCILIATION")
@@ -1115,8 +1409,34 @@ def place_order(
         return None
     if result is None:
         logger.error("order_send returned None for %s: %s", symbol, mt5.last_error())
+        try:
+            append_audit_event("market_order_response", {
+                "signal_id": signal_id,
+                "outcome": "no_result",
+                "last_error": str(mt5.last_error()),
+            })
+        except OSError:
+            logger.critical("Could not journal missing order result", exc_info=True)
         _update_execution_intent(signal_id, "UNKNOWN", broker_error=str(mt5.last_error()))
         set_control("PAUSED", reason=f"Order outcome for signal {signal_id} is unknown; reconcile broker history", source="INTENT_RECONCILIATION")
+        return None
+
+    try:
+        result_dict = result._asdict() if hasattr(result, "_asdict") else {
+            key: getattr(result, key, None)
+            for key in ("retcode", "order", "deal", "volume", "price", "bid", "ask", "comment", "request_id")
+        }
+        append_audit_event("market_order_response", {"signal_id": signal_id, "response": result_dict})
+    except OSError as exc:
+        _update_execution_intent(
+            signal_id,
+            "UNKNOWN",
+            order=int(getattr(result, "order", 0) or 0),
+            deal=int(getattr(result, "deal", 0) or 0),
+            audit_error=str(exc)[:500],
+        )
+        set_control("PAUSED", reason=f"Broker response audit failed for {signal_id}; reconcile broker history", source="AUDIT_FAILURE")
+        logger.critical("Broker response could not be durably journaled; order needs reconciliation", exc_info=True)
         return None
 
     if result.retcode == getattr(mt5, "TRADE_RETCODE_DONE_PARTIAL", -1):
@@ -1321,7 +1641,34 @@ def manage_trailing_stops(symbol: str | None = None) -> None:
             "sl": new_sl,
             "tp": pos.tp,
         }
-        result = mt5.order_send(request)
+        try:
+            append_audit_event("position_modify_request", {
+                "position": int(pos.ticket), "symbol": pos.symbol, "request": request,
+            })
+        except OSError as exc:
+            reason = f"Stop modification not sent because audit persistence failed: {exc}"
+            set_control("PAUSED", reason=reason, source="AUDIT_FAILURE")
+            logger.critical(reason)
+            return
+        try:
+            result = mt5.order_send(request)
+        except Exception as exc:
+            reason = f"Stop modification outcome is ambiguous for position {pos.ticket}; broker review required: {exc}"
+            set_control("PAUSED", reason=reason, source="MODIFICATION_RECONCILIATION")
+            logger.exception(reason)
+            return
+        try:
+            append_audit_event("position_modify_response", {
+                "position": int(pos.ticket),
+                "symbol": pos.symbol,
+                "retcode": getattr(result, "retcode", None),
+                "comment": getattr(result, "comment", None),
+                "last_error": None if result is not None else str(mt5.last_error()),
+            })
+        except OSError as exc:
+            set_control("PAUSED", reason=f"Stop modification response audit failed: {exc}", source="AUDIT_FAILURE")
+            logger.critical("Stop modification result could not be journaled", exc_info=True)
+            return
         if result is None or result.retcode != mt5.TRADE_RETCODE_DONE:
             logger.error(
                 "Trailing SL update failed for ticket %s: %s",

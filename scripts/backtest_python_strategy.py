@@ -3,7 +3,7 @@
 This is a strategy research aid, not a full-bot or broker simulator. It uses MT5-exported candle CSVs,
 conservative same-bar stop-first handling, explicit spread/slippage/commission,
 and reports train and out-of-sample periods separately. It does not model the
-LLM proposal/confidence/volume gate, news, portfolio checks, swaps, partial
+LLM proposal/confidence/volume gate, news, portfolio checks, partial
 fills, trailing stops, or broker-specific execution constraints.
 """
 
@@ -20,7 +20,7 @@ from typing import Any
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib" / "trading-engine"))
-from config import INDICATORS
+from config import INDICATORS, STRATEGY
 from strategy import compute_indicators
 
 
@@ -45,6 +45,23 @@ def _sha256(path: Path) -> str:
         for chunk in iter(lambda: source.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _entry_time_blocked(timestamp: pd.Timestamp) -> bool:
+    minute = timestamp.hour * 60 + timestamp.minute
+    if STRATEGY.enable_weekend_protection:
+        if timestamp.weekday() == 4 and timestamp.hour >= STRATEGY.weekend_close_friday_hour_utc:
+            return True
+        if timestamp.weekday() == 5:
+            return True
+        if timestamp.weekday() == 6 and timestamp.hour < STRATEGY.weekend_open_sunday_hour_utc:
+            return True
+    if STRATEGY.enable_rollover_protection:
+        start, end = STRATEGY.rollover_start_minute_utc, STRATEGY.rollover_end_minute_utc
+        inside_rollover = start <= minute < end if start < end else (minute >= start or minute < end)
+        if inside_rollover:
+            return True
+    return False
 
 
 def _period_metrics(trades: list[dict[str, Any]], start_equity: float) -> dict[str, Any]:
@@ -128,6 +145,10 @@ def _simulate(
     spread_points: float,
     slippage_points: float,
     commission_per_lot: float,
+    swap_long_per_lot_per_day: float,
+    swap_short_per_lot_per_day: float,
+    triple_swap_weekday: int,
+    rollover_hour_utc: int,
     volume_step: float,
     min_volume: float,
     max_volume: float,
@@ -142,6 +163,20 @@ def _simulate(
     spread = spread_points * point
     slippage = slippage_points * point
     half_spread_cost = spread / 2 + slippage
+
+    def swap_cost(opened: pd.Timestamp, closed: pd.Timestamp, position_side: int, volume: float) -> float:
+        rate = swap_long_per_lot_per_day if position_side > 0 else swap_short_per_lot_per_day
+        if rate == 0 or closed <= opened:
+            return 0.0
+        first_day = opened.normalize()
+        last_day = closed.normalize()
+        days = pd.date_range(first_day, last_day, freq="D", tz="UTC")
+        charge = 0.0
+        for day in days:
+            rollover = day + pd.Timedelta(hours=rollover_hour_utc)
+            if opened < rollover <= closed:
+                charge += rate * (3 if day.weekday() == triple_swap_weekday else 1) * volume
+        return charge
     first = max(2, int(h1["time"].searchsorted(start)))
     last = min(len(h1), int(h1["time"].searchsorted(end)))
     for idx in range(first, last):
@@ -157,12 +192,15 @@ def _simulate(
                 exit_mid = stop if stop_hit else target
                 exit_price = exit_mid - side * (slippage if price_basis == "bid" else half_spread_cost)
                 gross = (exit_price - entry) * side / tick_size * tick_value * lots
-                net = gross - 2 * commission_per_lot * lots
-                trades.append({"entry_time": opened_at.isoformat() if opened_at is not None else "", "exit_time": bar.time.isoformat(), "side": "BUY" if side > 0 else "SELL", "lots": lots, "entry": entry, "exit": exit_price, "exit_reason": "stop" if stop_hit else "target", "net_pnl": round(net, 2)})
+                swap = swap_cost(opened_at, bar.time, side, lots) if opened_at is not None else 0.0
+                net = gross - 2 * commission_per_lot * lots + swap
+                trades.append({"entry_time": opened_at.isoformat() if opened_at is not None else "", "exit_time": bar.time.isoformat(), "side": "BUY" if side > 0 else "SELL", "lots": lots, "entry": entry, "exit": exit_price, "exit_reason": "stop" if stop_hit else "target", "swap": round(swap, 2), "net_pnl": round(net, 2)})
                 equity += net
                 side = 0
                 exited_this_bar = True
         if side or exited_this_bar:
+            continue
+        if _entry_time_blocked(bar.time):
             continue
         h4_idx = int((h4["time"] + pd.Timedelta(hours=4)).searchsorted(bar.time, side="right") - 1)
         if h4_idx < 0:
@@ -210,8 +248,9 @@ def _simulate(
             exit_mid = stop if same_bar_stop else target
             exit_price = exit_mid - side * (slippage if price_basis == "bid" else half_spread_cost)
             gross = (exit_price - entry) * side / tick_size * tick_value * lots
-            net = gross - 2 * commission_per_lot * lots
-            trades.append({"entry_time": opened_at.isoformat(), "exit_time": bar.time.isoformat(), "side": "BUY" if side > 0 else "SELL", "lots": lots, "entry": entry, "exit": exit_price, "exit_reason": "stop" if same_bar_stop else "target", "net_pnl": round(net, 2)})
+            swap = swap_cost(opened_at, bar.time, side, lots)
+            net = gross - 2 * commission_per_lot * lots + swap
+            trades.append({"entry_time": opened_at.isoformat(), "exit_time": bar.time.isoformat(), "side": "BUY" if side > 0 else "SELL", "lots": lots, "entry": entry, "exit": exit_price, "exit_reason": "stop" if same_bar_stop else "target", "swap": round(swap, 2), "net_pnl": round(net, 2)})
             equity += net
             side = 0
     if side and opened_at is not None and last > first:
@@ -221,13 +260,19 @@ def _simulate(
         else:
             exit_price = float(final_bar.close) - side * half_spread_cost
         gross = (exit_price - entry) * side / tick_size * tick_value * lots
-        net = gross - 2 * commission_per_lot * lots
-        trades.append({"entry_time": opened_at.isoformat(), "exit_time": final_bar.time.isoformat(), "side": "BUY" if side > 0 else "SELL", "lots": lots, "entry": entry, "exit": exit_price, "exit_reason": "period_end", "net_pnl": round(net, 2)})
+        swap = swap_cost(opened_at, final_bar.time, side, lots)
+        net = gross - 2 * commission_per_lot * lots + swap
+        trades.append({"entry_time": opened_at.isoformat(), "exit_time": final_bar.time.isoformat(), "side": "BUY" if side > 0 else "SELL", "lots": lots, "entry": entry, "exit": exit_price, "exit_reason": "period_end", "swap": round(swap, 2), "net_pnl": round(net, 2)})
     return trades
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--broker", required=True, help="Broker/company name and server label (no credentials)")
+    parser.add_argument("--symbol", required=True, help="Exact broker symbol used for both CSV exports")
+    parser.add_argument("--account-mode", choices=("hedging", "netting"), required=True)
+    parser.add_argument("--account-currency", required=True, help="Three-letter account currency")
+    parser.add_argument("--leverage", type=int, required=True, help="Account leverage denominator, e.g. 100 for 1:100")
     parser.add_argument("--h1", required=True, type=Path, help="MT5 H1 CSV: time,open,high,low,close")
     parser.add_argument("--h4", required=True, type=Path, help="MT5 H4 CSV: time,open,high,low,close")
     parser.add_argument("--output", type=Path, default=Path("backtest_report.json"))
@@ -239,6 +284,10 @@ def main() -> None:
     parser.add_argument("--spread-points", type=float, required=True)
     parser.add_argument("--slippage-points", type=float, required=True)
     parser.add_argument("--commission-per-lot", type=float, required=True)
+    parser.add_argument("--swap-long-per-lot-per-day", type=float, required=True, help="signed account-currency swap for one long lot per broker rollover day")
+    parser.add_argument("--swap-short-per-lot-per-day", type=float, required=True, help="signed account-currency swap for one short lot per broker rollover day")
+    parser.add_argument("--triple-swap-weekday", type=int, choices=range(7), required=True, help="broker weekday for triple swap: Monday=0 through Sunday=6")
+    parser.add_argument("--rollover-hour-utc", type=int, choices=range(24), required=True, help="broker rollover hour expressed in UTC")
     parser.add_argument("--volume-step", type=float, default=0.01)
     parser.add_argument("--min-volume", type=float, default=0.01)
     parser.add_argument("--max-volume", type=float, default=50.0)
@@ -249,7 +298,8 @@ def main() -> None:
     args = parser.parse_args()
     positive = (args.equity, args.risk_pct, args.point, args.tick_size, args.tick_value, args.volume_step, args.min_volume, args.max_volume, args.stop_atr, args.target_atr)
     nonnegative = (args.spread_points, args.slippage_points, args.commission_per_lot)
-    if any(not math.isfinite(value) or value <= 0 for value in positive) or any(not math.isfinite(value) or value < 0 for value in nonnegative) or args.max_volume < args.min_volume or not 0.5 <= args.train_fraction < 1:
+    swap_rates = (args.swap_long_per_lot_per_day, args.swap_short_per_lot_per_day)
+    if any(not math.isfinite(value) or value <= 0 for value in positive) or any(not math.isfinite(value) or value < 0 for value in nonnegative) or any(not math.isfinite(value) for value in swap_rates) or args.max_volume < args.min_volume or args.leverage <= 0 or len(args.account_currency) != 3 or not args.account_currency.isalpha() or not 0.5 <= args.train_fraction < 1:
         parser.error("equity/risk/price/volume/ATR values must be positive; costs nonnegative; volume range valid; train-fraction in [0.5, 1)")
     h1_raw, h4_raw = _load_csv(args.h1), _load_csv(args.h4)
     h1, h4 = compute_indicators(h1_raw.set_index("time")), compute_indicators(h4_raw.set_index("time"))
@@ -267,6 +317,10 @@ def main() -> None:
         "spread_points": args.spread_points,
         "slippage_points": args.slippage_points,
         "commission_per_lot": args.commission_per_lot,
+        "swap_long_per_lot_per_day": args.swap_long_per_lot_per_day,
+        "swap_short_per_lot_per_day": args.swap_short_per_lot_per_day,
+        "triple_swap_weekday": args.triple_swap_weekday,
+        "rollover_hour_utc": args.rollover_hour_utc,
         "volume_step": args.volume_step,
         "min_volume": args.min_volume,
         "max_volume": args.max_volume,
@@ -278,8 +332,31 @@ def main() -> None:
     test = _simulate(h1, h4, split, h1.time.iloc[-1] + pd.Timedelta(hours=1), **common)
     report = {
         "strategy": "closed H1/H4 EMA50/200 + RSI14 confirmation; ATR stop/target",
+        "broker_profile": {"broker": args.broker, "symbol": args.symbol, "timeframes": ["H1", "H4"], "account_mode": args.account_mode, "account_currency": args.account_currency.upper(), "leverage": args.leverage},
         "data": {"h1": str(args.h1), "h4": str(args.h4), "h1_sha256": _sha256(args.h1), "h4_sha256": _sha256(args.h4), "h1_rows": len(h1), "h4_rows": len(h4), "train_end_utc": split.isoformat(), "test_start_utc": split.isoformat()},
-        "assumptions": {"price_basis": args.price_basis, "spread_points": args.spread_points, "slippage_points": args.slippage_points, "commission_per_lot_per_side": args.commission_per_lot, "risk_pct": args.risk_pct, "same_bar_rule": "stop first", "limitations": ["does not model LLM proposal/confidence/volume", "no news blackout", "no portfolio checks", "no swaps", "no trailing stops", "no partial fills", "no broker-specific stop/freeze/session behavior", "not a Strategy Tester substitute"]},
+        "assumptions": {
+            "price_basis": args.price_basis,
+            "spread_points": args.spread_points,
+            "slippage_points": args.slippage_points,
+            "commission_per_lot_per_side": args.commission_per_lot,
+            "swap_long_per_lot_per_rollover_day": args.swap_long_per_lot_per_day,
+            "swap_short_per_lot_per_rollover_day": args.swap_short_per_lot_per_day,
+            "triple_swap_weekday": args.triple_swap_weekday,
+            "rollover_hour_utc": args.rollover_hour_utc,
+            "risk_pct": args.risk_pct,
+            "stop_atr": args.stop_atr,
+            "target_atr": args.target_atr,
+            "entry_windows_utc": {
+                "rollover_enabled": STRATEGY.enable_rollover_protection,
+                "rollover_start_minute": STRATEGY.rollover_start_minute_utc,
+                "rollover_end_minute": STRATEGY.rollover_end_minute_utc,
+                "weekend_enabled": STRATEGY.enable_weekend_protection,
+                "friday_close_hour": STRATEGY.weekend_close_friday_hour_utc,
+                "sunday_open_hour": STRATEGY.weekend_open_sunday_hour_utc,
+            },
+            "same_bar_rule": "stop first",
+            "limitations": ["account mode and leverage are provenance only; account-specific margin behavior is not simulated", "does not model LLM proposal/confidence/volume", "no news blackout", "no portfolio checks", "no trailing stops", "no partial fills", "no broker-specific stop/freeze/per-symbol session behavior", "not a Strategy Tester substitute"],
+        },
         "train": _period_metrics(train, args.equity),
         "out_of_sample": _period_metrics(test, args.equity),
         "trades": train + test,

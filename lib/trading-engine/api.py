@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+import json
 import logging
 import os
 import time
@@ -11,15 +12,16 @@ from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Lock
-from typing import Any
+from typing import Any, Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import BaseModel, Field
 
 from adaptive_optimization import adaptive_optimizer
+from audit_log import append_audit_event, read_audit_events
 from config import (
     ADVANCED_ANALYSIS,
     AI,
@@ -39,14 +41,17 @@ from data_provider import (
     mt5,
     mt5_operation_lock,
     resolve_and_validate_symbols,
+    resolved_symbol,
     shutdown_connection,
 )
 from execution import (
     close_bot_positions,
+    flatten_account_exposure,
     execution_intents,
     reconcile_execution_intent,
     reset_max_drawdown_guard,
     risk_guard_status,
+    reset_consecutive_loss_guard,
 )
 from metrics import (
     API_LATENCY,
@@ -59,6 +64,7 @@ from metrics import (
 )
 from news_provider import get_latest_high_impact_news
 from portfolio_risk_manager import portfolio_risk_manager
+from recovery import disk_space_status, reconcile_after_restart
 from runtime_state import (
     add_log,
     control_state,
@@ -145,6 +151,18 @@ class IntentReconciliationPayload(BaseModel):
     evidence: str = Field(..., min_length=8, max_length=500)
 
 
+class GuardResetPayload(BaseModel):
+    evidence: str = Field(..., min_length=8, max_length=500)
+
+
+class RecoveryAcknowledgementPayload(BaseModel):
+    evidence: str = Field(..., min_length=8, max_length=500)
+
+
+class FlattenAccountPayload(BaseModel):
+    confirmation: Literal["CLOSE ENTIRE ACCOUNT"]
+
+
 def _account() -> Any:
     with mt5_operation_lock():
         ensure_connected()
@@ -176,7 +194,7 @@ def _position_rows() -> list[dict[str, Any]]:
 def _history_deals(days: int = 90) -> list[Any]:
     with mt5_operation_lock():
         ensure_connected()
-        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        now = datetime.now(timezone.utc)
         start = now - timedelta(days=days)
         deals = mt5.history_deals_get(start, now)
         if deals is None:
@@ -197,13 +215,54 @@ def _deal_net(deal: Any) -> float:
     )
 
 
+def _closed_position_results(days: int = 90) -> list[dict[str, Any]]:
+    """Aggregate partial deal rows into one realized result per closed position."""
+    with mt5_operation_lock():
+        ensure_connected()
+        now = datetime.now(timezone.utc)
+        deals = mt5.history_deals_get(now - timedelta(days=days), now)
+        if deals is None:
+            return []
+        open_positions = mt5.positions_get()
+        if open_positions is None:
+            raise HTTPException(status_code=503, detail="Could not reconcile open positions with broker history")
+        open_ids = {int(getattr(position, "identifier", position.ticket)) for position in open_positions}
+        closing = {
+            getattr(mt5, "DEAL_ENTRY_OUT", 1),
+            getattr(mt5, "DEAL_ENTRY_OUT_BY", 3),
+            getattr(mt5, "DEAL_ENTRY_INOUT", 2),
+        }
+        grouped: dict[int, list[Any]] = {}
+        for deal in deals:
+            if getattr(deal, "magic", None) != RISK.magic_number or getattr(deal, "entry", None) not in closing:
+                continue
+            position_id = int(getattr(deal, "position_id", 0) or 0)
+            if position_id and position_id not in open_ids:
+                grouped.setdefault(position_id, []).append(deal)
+        results = []
+        for position_id in grouped:
+            position_deals = mt5.history_deals_get(position=position_id)
+            if position_deals is None:
+                continue
+            results.append({
+                "position_id": position_id,
+                "net_pnl": sum(_deal_net(deal) + float(getattr(deal, "fee", 0.0) or 0.0) for deal in position_deals),
+                "closed_at": max(int(getattr(deal, "time", 0) or 0) for deal in grouped[position_id]),
+            })
+        return sorted(results, key=lambda row: row["closed_at"])
+
+
 @app.get("/api/health", dependencies=[Depends(protected)])
 def health() -> JSONResponse:
     state = read()
     connected = bool(state["connected"])
     mt5_healthy = False
     data_fresh = False
+    tick_fresh = False
+    disk_status: dict[str, Any] = {"ok": False, "error": "not checked"}
+    trade_permissions_ok = EXECUTION.mode != "live"
     last_candle_age_seconds = None
+    last_tick_age_seconds = None
     terminal_info_str = None
 
     try:
@@ -212,8 +271,18 @@ def health() -> JSONResponse:
             if info and info.connected:
                 mt5_healthy = True
                 terminal_info_str = f"{info.name} build {info.build}"
-                primary = TRADING_SYMBOLS[0].name
-                rates = mt5.copy_rates_from_pos(primary, mt5.TIMEFRAME_H1, 1)
+                account_info = mt5.account_info()
+                if account_info is not None:
+                    trade_permissions_ok = (
+                        EXECUTION.mode != "live"
+                        or (
+                            bool(getattr(info, "trade_allowed", False))
+                            and bool(getattr(account_info, "trade_allowed", False))
+                            and bool(getattr(account_info, "trade_expert", False))
+                        )
+                    )
+                primary = resolved_symbol(TRADING_SYMBOLS[0].name)
+                rates = mt5.copy_rates_from_pos(primary, mt5.TIMEFRAME_H1, 1, 1)
                 if rates is not None and len(rates) > 0:
                     last_candle_age_seconds = time_mod.time() - rates[0]["time"]
                     data_fresh = (
@@ -221,10 +290,19 @@ def health() -> JSONResponse:
                         <= last_candle_age_seconds
                         <= DEPLOYMENT.max_candle_age_seconds
                     )
+                tick = mt5.symbol_info_tick(primary)
+                if tick is not None and getattr(tick, "time", 0):
+                    last_tick_age_seconds = time_mod.time() - tick.time
+                    tick_fresh = 0 <= last_tick_age_seconds <= DEPLOYMENT.max_tick_age_seconds
     except Exception:
         logger.debug("Health check could not inspect MT5", exc_info=True)
 
-    healthy = connected and mt5_healthy and data_fresh
+    try:
+        disk_status = disk_space_status()
+    except Exception as exc:
+        disk_status = {"ok": False, "error": str(exc)}
+
+    healthy = connected and mt5_healthy and data_fresh and tick_fresh and trade_permissions_ok and disk_status["ok"]
     MT5_CONNECTED.set(1.0 if mt5_healthy else 0.0)
     if last_candle_age_seconds is not None:
         MT5_LAST_CANDLE_AGE.set(last_candle_age_seconds)
@@ -233,9 +311,14 @@ def health() -> JSONResponse:
         "connected": connected,
         "mt5_healthy": mt5_healthy,
         "data_fresh": data_fresh,
+        "tick_fresh": tick_fresh,
+        "trade_permissions_ok": trade_permissions_ok,
         "terminal": terminal_info_str,
         "last_candle_age_seconds": last_candle_age_seconds,
+        "last_tick_age_seconds": last_tick_age_seconds,
         "max_candle_age_seconds": DEPLOYMENT.max_candle_age_seconds,
+        "max_tick_age_seconds": DEPLOYMENT.max_tick_age_seconds,
+        "disk": disk_status,
         "service": "aegis-quant",
         "tradingMode": EXECUTION.mode,
     }
@@ -258,17 +341,21 @@ def settings() -> dict[str, Any]:
         "credentialsConfigured": bool(state.get("connected")),
         "aiConfigured": bool(AI.api_key),
         "tradingMode": EXECUTION.mode,
-        "symbols": [symbol.name for symbol in TRADING_SYMBOLS],
+        "symbols": [resolved_symbol(symbol.name) for symbol in TRADING_SYMBOLS],
         "timeframeTrigger": "H1",
         "timeframeBias": "H4",
         "riskPerTradePct": RISK.risk_per_trade_pct,
         "atrStopMultiplier": RISK.atr_sl_multiplier,
         "atrTakeProfitMultiplier": RISK.atr_tp_multiplier,
         "maxConcurrentPositions": RISK.max_concurrent_positions,
+        "maxPositionsPerSymbol": RISK.max_positions_per_symbol,
+        "maxSymbolRiskPct": RISK.max_symbol_risk_pct,
         "maxDailyLossPct": RISK.max_daily_loss_pct,
         "maxDrawdownFromPeakPct": RISK.max_drawdown_from_peak_pct,
         "maxTradesPerDay": RISK.max_trades_per_day,
         "magicNumber": RISK.magic_number,
+        "maxTickAgeSeconds": DEPLOYMENT.max_tick_age_seconds,
+        "minFreeDiskGb": DEPLOYMENT.min_free_disk_gb,
     }
 
 
@@ -302,14 +389,14 @@ def save_credentials(payload: CredentialsPayload) -> dict[str, Any]:
 
 
 @app.get("/api/account", dependencies=[Depends(protected)])
-def account() -> dict[str, float]:
+def account() -> dict[str, Any]:
     info = _account()
     EQUITY.set(float(info.equity))
     DRAWDOWN.set(max(0.0, (info.equity - (info.balance or info.equity)) / info.equity * 100 if info.equity else 0.0))
     now = datetime.now(timezone.utc)
-    day_start = now.replace(hour=0, minute=0, second=0, microsecond=0).replace(tzinfo=None)
+    day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
     with mt5_operation_lock():
-        deals = mt5.history_deals_get(day_start, now.replace(tzinfo=None)) or []
+        deals = mt5.history_deals_get(day_start, now) or []
     realized_today = sum(
         _deal_net(deal) for deal in deals if getattr(deal, "magic", None) == RISK.magic_number
     )
@@ -320,6 +407,14 @@ def account() -> dict[str, float]:
         "todaysPnl": realized_today + floating_today,
         "freeMargin": float(info.margin_free),
         "marginLevel": float(info.margin_level or 0.0),
+        "login": int(info.login),
+        "server": str(info.server),
+        "currency": str(info.currency),
+        "leverage": int(info.leverage),
+        "tradeMode": int(info.trade_mode),
+        "marginMode": int(info.margin_mode),
+        "tradeAllowed": bool(getattr(info, "trade_allowed", False)),
+        "expertAllowed": bool(getattr(info, "trade_expert", False)),
     }
 
 
@@ -331,14 +426,38 @@ def positions() -> list[dict[str, Any]]:
 
 @app.post("/api/positions/close-all", dependencies=[Depends(protected_credentials)])
 def close_all_positions() -> dict[str, Any]:
+    # Persist the entry pause before submitting any close requests so a
+    # concurrent signal cannot reopen exposure during the flatten operation.
+    try:
+        set_control("PAUSED", "Operator requested close of bot-managed positions", "EMERGENCY_CLOSE")
+    except OSError:
+        logger.critical("Could not durably record close pause; proceeding with bot-position close", exc_info=True)
     result = close_bot_positions()
     closed = result["closed"]
     failed = result["failed"]
     add_log(
         "WARN" if failed else "INFO",
-        f"Operator close-all: closed {len(closed)} of {len(closed) + len(failed)} bot-managed positions",
+        f"Operator close-all: closed {len(closed)} of {len(closed) + len(failed)} bot-managed positions; entries remain paused",
     )
     return {"ok": not failed, **result}
+
+
+@app.post("/api/account/flatten", dependencies=[Depends(protected_credentials)])
+def flatten_account(payload: FlattenAccountPayload) -> dict[str, Any]:
+    """Emergency action: pause entries, cancel every pending order, close every position."""
+    try:
+        set_control("PAUSED", "Operator requested full account flatten", "ACCOUNT_FLATTEN")
+    except OSError:
+        # set_control fails closed in memory when durable state cannot be
+        # written. Continue with this risk-reducing action despite audit I/O.
+        logger.critical("Could not durably record flatten pause; proceeding with emergency flatten", exc_info=True)
+    result = flatten_account_exposure()
+    failed = result["failed"] or result["pending_failures"]
+    add_log(
+        "ERROR" if failed else "WARN",
+        f"Full account flatten: closed {len(result['closed'])} positions, cancelled {len(result['cancelled_orders'])} pending orders; entries remain paused",
+    )
+    return {"ok": not failed, **result, "entries_paused": True}
 
 
 @app.get("/api/risk", dependencies=[Depends(protected)])
@@ -353,9 +472,16 @@ def risk() -> dict[str, Any]:
         "dailyLossCeilingPct": RISK.max_daily_loss_pct,
         "marginUtilizedPct": margin / equity * 100.0 if equity else 0.0,
         "openPositions": len(_position_rows()),
+        "maxPositionsPerSymbol": RISK.max_positions_per_symbol,
+        "maxSymbolRiskPct": RISK.max_symbol_risk_pct,
         "tradesToday": guard["tradesToday"],
         "maxTradesPerDay": RISK.max_trades_per_day,
+        "consecutiveLosses": guard["consecutiveLosses"],
+        "maxConsecutiveLosses": RISK.max_consecutive_losses,
+        "consecutiveLossHalted": guard["consecutiveLossHalted"],
         "peakDrawdownHalted": guard["peakDrawdownHalted"],
+        "dailyLossHalted": guard["dailyLossHalted"],
+        "weeklyLossHalted": guard["weeklyLossHalted"],
         "riskPerTradePct": RISK.risk_per_trade_pct,
     }
 
@@ -365,6 +491,13 @@ def reset_peak_drawdown() -> dict[str, Any]:
     """Explicit operator action; never reset the peak-drawdown latch automatically."""
     reset_max_drawdown_guard()
     return {"ok": True, "message": "Peak drawdown guard reset."}
+
+
+@app.post("/api/risk/reset-consecutive-losses", dependencies=[Depends(protected_credentials)])
+def reset_consecutive_losses(payload: GuardResetPayload) -> dict[str, Any]:
+    reset_consecutive_loss_guard(payload.evidence)
+    add_log("WARN", "Consecutive-loss guard reset after operator evidence was recorded")
+    return {"ok": True, "message": "Consecutive-loss guard reset; entries remain subject to other controls."}
 
 
 @app.get("/api/control", dependencies=[Depends(protected)])
@@ -384,12 +517,56 @@ def set_control_endpoint(payload: ControlPayload) -> dict[str, Any]:
                 status_code=409,
                 detail={"error": "execution_intents_need_reconciliation", "signal_ids": sorted(unresolved)},
             )
+        if EXECUTION.live_orders_enabled:
+            readiness = reconcile_after_restart()
+            if not readiness.get("ready"):
+                raise HTTPException(
+                    status_code=409,
+                    detail={"error": "recovery_checks_failed", "recovery": readiness},
+                )
+            guards = risk_guard_status()
+            if guards.get("dailyLossHalted") or guards.get("weeklyLossHalted") or guards.get("peakDrawdownHalted") or guards.get("consecutiveLossHalted"):
+                raise HTTPException(status_code=409, detail={"error": "risk_guard_latched", "risk": guards})
     return set_control(payload.status, payload.reason, payload.source)
+
+
+@app.get("/api/recovery", dependencies=[Depends(protected)])
+def get_recovery_state() -> dict[str, Any]:
+    return read().get("recovery", {"ready": False, "mode": "SAFE_MODE"})
+
+
+@app.post("/api/recovery/acknowledge", dependencies=[Depends(protected_credentials)])
+def acknowledge_broker_recovery(payload: RecoveryAcknowledgementPayload) -> dict[str, Any]:
+    unresolved = [
+        key for key, row in execution_intents().items()
+        if row.get("status") in {"SUBMITTING", "UNKNOWN", "PARTIAL"}
+    ]
+    if unresolved:
+        raise HTTPException(status_code=409, detail={"error": "execution_intents_need_reconciliation", "signal_ids": unresolved})
+    try:
+        append_audit_event("broker_recovery_acknowledgement_requested", {
+            "evidence": payload.evidence.strip()[:500],
+        })
+        result = reconcile_after_restart(acknowledge_broker_changes=True)
+        append_audit_event("broker_recovery_acknowledged", {
+            "evidence": payload.evidence.strip()[:500], "recovery": result,
+        })
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Recovery acknowledgement could not be persisted: {exc}") from exc
+    if not result.get("ready"):
+        raise HTTPException(status_code=409, detail={"error": "recovery_checks_failed", "recovery": result})
+    add_log("WARN", "Operator acknowledged reconciled broker state; entries remain paused until explicitly re-armed")
+    return result
 
 
 @app.get("/api/execution/intents", dependencies=[Depends(protected)])
 def get_execution_intents() -> dict[str, dict[str, Any]]:
     return execution_intents()
+
+
+@app.get("/api/audit", dependencies=[Depends(protected)])
+def audit(limit: int = Query(default=500, ge=1, le=5000)) -> list[dict[str, Any]]:
+    return read_audit_events(limit)
 
 
 @app.post(
@@ -459,7 +636,7 @@ def calendar() -> dict[str, Any]:
 
 @app.get("/api/performance", dependencies=[Depends(protected)])
 def performance() -> dict[str, Any]:
-    results = [_deal_net(deal) for deal in _history_deals()]
+    results = [float(row["net_pnl"]) for row in _closed_position_results()]
     wins = [value for value in results if value > 0]
     losses = [value for value in results if value < 0]
     gross_profit = sum(wins)
@@ -476,12 +653,12 @@ def performance() -> dict[str, Any]:
 @app.get("/api/equity-curve", dependencies=[Depends(protected)])
 def equity_curve() -> dict[str, Any]:
     info = _account()
-    deals = sorted(_history_deals(days=30), key=lambda deal: deal.time)
+    deals = _closed_position_results(days=30)
     current_equity = float(info.equity)
     daily: dict[str, float] = {}
     for deal in deals:
-        date = datetime.fromtimestamp(deal.time, timezone.utc).date().isoformat()
-        daily[date] = daily.get(date, 0.0) + _deal_net(deal)
+        date = datetime.fromtimestamp(deal["closed_at"], timezone.utc).date().isoformat()
+        daily[date] = daily.get(date, 0.0) + float(deal["net_pnl"])
     points = []
     running = current_equity - sum(daily.values())
     for date, pnl in sorted(daily.items()):
@@ -533,7 +710,17 @@ def metrics() -> Response:
 
 @app.get("/api/logs", dependencies=[Depends(protected)])
 def logs() -> list[dict[str, Any]]:
-    return read().get("logs", [])
+    items = list(read().get("logs", []))
+    for event in read_audit_events(200):
+        timestamp = str(event.get("timestamp_utc", ""))
+        items.append({
+            "id": f"audit-{timestamp}-{event.get('event', 'event')}",
+            "time": timestamp,
+            "level": "WARN" if "halt" in str(event.get("event", "")).lower() or "close" in str(event.get("event", "")).lower() else "INFO",
+            "message": f"AUDIT {event.get('event', 'event')}: {json.dumps(event.get('payload', {}), sort_keys=True, default=str)}",
+            "timestamp_utc": timestamp,
+        })
+    return sorted(items, key=lambda row: str(row.get("timestamp_utc", row.get("id", ""))))[-300:]
 
 
 # ---------------------------------------------------------------------------

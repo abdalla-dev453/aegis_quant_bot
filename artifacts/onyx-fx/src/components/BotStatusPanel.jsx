@@ -25,6 +25,7 @@ export default function BotStatusPanel({
   account,
   risk,
   control,
+  health,
   proposals,
   orders,
   logs,
@@ -66,6 +67,11 @@ export default function BotStatusPanel({
       <div className="mt-4 grid gap-3 border-t border-border pt-3 text-[11px] sm:grid-cols-2">
         <p className="min-w-0 truncate text-ink-dim"><span className="text-ink-faint">Last order</span><span className="mx-2 text-border">/</span>{order}</p>
         <p className="min-w-0 wrap-break-word text-ink-dim"><span className="text-ink-faint">Last event</span><span className="mx-2 text-border">/</span>{lastEvent?.message ?? "--"}</p>
+      </div>
+      <div className="mt-3 flex flex-wrap gap-x-5 gap-y-1 border-t border-border pt-3 font-mono text-[10px]" aria-label="Runtime health checks">
+        <span className={health?.mt5_healthy ? "text-bull" : "text-bear"}>MT5 {health?.mt5_healthy ? "CONNECTED" : "OFFLINE"}</span>
+        <span className={health?.tick_fresh ? "text-bull" : "text-warn"}>Tick {health?.last_tick_age_seconds == null ? "UNKNOWN" : `${Math.max(0, Math.round(health.last_tick_age_seconds))}s`} / {health?.max_tick_age_seconds ?? "--"}s</span>
+        <span className={health?.disk?.ok ? "text-bull" : "text-bear"}>Disk {health?.disk?.free_gb == null ? "UNKNOWN" : `${health.disk.free_gb} GB free`} / {health?.disk?.minimum_free_gb ?? "--"} GB</span>
       </div>
     </Panel>
   );

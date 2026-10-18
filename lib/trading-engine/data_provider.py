@@ -20,6 +20,7 @@ from threading import RLock
 from typing import Any, cast
 
 import pandas as pd
+from audit_log import append_audit_event
 
 try:
     import MetaTrader5 as mt5
@@ -196,12 +197,25 @@ def _initialize_connection(
                         and CREDENTIALS.expected_server == str(account_info.server)
                         and int(account_info.trade_mode) == expected_mode
                         and int(account_info.margin_mode) == expected_margin_mode
+                        and CREDENTIALS.expected_currency == str(account_info.currency)
+                        and CREDENTIALS.expected_leverage == int(account_info.leverage)
                     )
                     if not identity_matches:
                         mt5.shutdown()
                         raise MT5ConnectionError(
-                            "Connected MT5 account does not match configured expected login, "
-                            "server, demo/real mode, and hedging/netting mode; live trading remains disabled."
+                            "Connected MT5 account does not match expected login, server, "
+                            "trade mode, margin mode, currency, or leverage; live trading remains disabled."
+                        )
+                    terminal_info = mt5.terminal_info()
+                    if (
+                        terminal_info is None
+                        or not bool(getattr(terminal_info, "trade_allowed", False))
+                        or not bool(getattr(account_info, "trade_allowed", False))
+                        or not bool(getattr(account_info, "trade_expert", False))
+                    ):
+                        mt5.shutdown()
+                        raise MT5ConnectionError(
+                            "Live trading blocked: terminal Algo Trading, account trading, or EA permissions are disabled."
                         )
                 _state.connected = True
                 _state.last_error = None
@@ -300,6 +314,34 @@ def resolve_and_validate_symbols() -> dict[str, str]:
         if actual != sym_cfg.name:
             logger.warning("Symbol '%s' resolved to broker name '%s'.", sym_cfg.name, actual)
         resolved[sym_cfg.name] = actual
+    if EXECUTION.live_orders_enabled and set(resolved.values()) != set(CREDENTIALS.expected_symbols):
+        mt5.shutdown()
+        _state.connected = False
+        raise MT5ConnectionError(
+            "Resolved broker symbols do not exactly match MT5_EXPECTED_SYMBOLS; "
+            f"expected={sorted(CREDENTIALS.expected_symbols)}, actual={sorted(resolved.values())}"
+        )
+    if EXECUTION.live_orders_enabled:
+        account = mt5.account_info()
+        terminal = mt5.terminal_info()
+        try:
+            append_audit_event("broker_profile_verified", {
+                "login": int(account.login),
+                "server": str(account.server),
+                "trade_mode": int(account.trade_mode),
+                "margin_mode": int(account.margin_mode),
+                "currency": str(account.currency),
+                "leverage": int(account.leverage),
+                "symbols": resolved,
+                "terminal": str(getattr(terminal, "name", "")),
+                "terminal_build": int(getattr(terminal, "build", 0) or 0),
+                "trade_allowed": bool(getattr(account, "trade_allowed", False)),
+                "expert_allowed": bool(getattr(account, "trade_expert", False)),
+            })
+        except OSError as exc:
+            mt5.shutdown()
+            _state.connected = False
+            raise MT5ConnectionError(f"Could not persist broker profile verification evidence: {exc}") from exc
     _symbol_resolution.update(resolved)
     return resolved
 
@@ -309,21 +351,67 @@ def resolved_symbol(base_name: str) -> str:
 
 
 @mt5_serialized
+def validate_live_account_profile(require_trade_permissions: bool = True) -> Any:
+    """Recheck pinned account identity and current terminal trade permissions."""
+    require_mt5_runtime()
+    ensure_connected()
+    account = mt5.account_info()
+    terminal = mt5.terminal_info()
+    if account is None or terminal is None:
+        raise MT5ConnectionError("MT5 account or terminal information is unavailable.")
+    expected_trade_mode = {
+        "demo": getattr(mt5, "ACCOUNT_TRADE_MODE_DEMO", 0),
+        "real": getattr(mt5, "ACCOUNT_TRADE_MODE_REAL", 2),
+    }[CREDENTIALS.expected_trade_mode]
+    expected_margin_mode = {
+        "hedging": getattr(mt5, "ACCOUNT_MARGIN_MODE_RETAIL_HEDGING", 2),
+        "netting": getattr(mt5, "ACCOUNT_MARGIN_MODE_RETAIL_NETTING", 0),
+    }[CREDENTIALS.expected_margin_mode]
+    if (
+        int(account.login) != CREDENTIALS.expected_login
+        or str(account.server) != CREDENTIALS.expected_server
+        or int(account.trade_mode) != expected_trade_mode
+        or int(account.margin_mode) != expected_margin_mode
+        or str(account.currency) != CREDENTIALS.expected_currency
+        or int(account.leverage) != CREDENTIALS.expected_leverage
+    ):
+        raise MT5ConnectionError("Connected account no longer matches the pinned live-trading profile.")
+    if require_trade_permissions and (
+        not bool(getattr(terminal, "trade_allowed", False))
+        or not bool(getattr(account, "trade_allowed", False))
+        or not bool(getattr(account, "trade_expert", False))
+    ):
+        raise MT5ConnectionError("Terminal Algo Trading or account expert-trading permission is disabled.")
+    return account
+
+
+@mt5_serialized
 def validate_symbol_trade_constraints(
-    symbol: str, entry_price: float, sl: float, tp: float
+    symbol: str, entry_price: float, sl: float, tp: float, direction: str | None = None
 ) -> None:
     """Reject invalid broker limits before sending a server order."""
     require_mt5_runtime()
     ensure_connected()
+    if EXECUTION.live_orders_enabled:
+        validate_live_account_profile()
     info = mt5.symbol_info(symbol)
     if info is None:
         raise MT5ConnectionError(f"symbol_info() failed for {symbol}: {mt5.last_error()}")
 
-    if not info.trade_mode:
-        raise MT5ConnectionError(f"Symbol '{symbol}' is not tradeable on this broker/server.")
+    mode = int(getattr(info, "trade_mode", 0) or 0)
+    disabled = getattr(mt5, "SYMBOL_TRADE_MODE_DISABLED", 0)
+    long_only = getattr(mt5, "SYMBOL_TRADE_MODE_LONGONLY", 1)
+    short_only = getattr(mt5, "SYMBOL_TRADE_MODE_SHORTONLY", 2)
+    close_only = getattr(mt5, "SYMBOL_TRADE_MODE_CLOSEONLY", 3)
+    full = getattr(mt5, "SYMBOL_TRADE_MODE_FULL", 4)
+    if mode in {disabled, close_only}:
+        raise MT5ConnectionError(f"Symbol '{symbol}' is disabled or close-only on this broker/server.")
+    if direction == "BUY" and mode not in {long_only, full}:
+        raise MT5ConnectionError(f"Broker does not currently permit BUY entries for {symbol}.")
+    if direction == "SELL" and mode not in {short_only, full}:
+        raise MT5ConnectionError(f"Broker does not currently permit SELL entries for {symbol}.")
 
     stop_level = int(getattr(info, "trade_stops_level", 0) or 0)
-    freeze_level = int(getattr(info, "trade_freeze_level", 0) or 0)
     point = float(getattr(info, "point", 0.0) or 0.0)
 
     if stop_level > 0:
@@ -332,11 +420,6 @@ def validate_symbol_trade_constraints(
             raise MT5ConnectionError(
                 f"Broker stop distance for {symbol} is below {min_distance} and was rejected."
             )
-
-    if freeze_level > 0:
-        tick = mt5.symbol_info_tick(symbol)
-        if tick is not None and abs(tick.ask - tick.bid) > freeze_level * point:
-            raise MT5ConnectionError(f"Symbol {symbol} exceeds broker freeze level; trade aborted.")
 
     if not (entry_price > 0 and sl > 0 and tp > 0):
         raise MT5ConnectionError(

@@ -1,30 +1,35 @@
 import React from "react";
 import Panel from "./Panel.jsx";
 
-function money(n, opts = {}) {
-  return n.toLocaleString("en-US", { style: "currency", currency: "USD", ...opts });
+function money(n, currency = "USD", opts = {}) {
+  return n.toLocaleString("en-US", { style: "currency", currency: /^[A-Z]{3}$/.test(currency) ? currency : "USD", ...opts });
 }
 
 export function AccountCard({ account }) {
   const pnlPositive = account.todaysPnl >= 0;
   return (
     <Panel title="Account · Equity & Balance">
-      <div className="font-mono text-2xl font-semibold text-ink">{money(account.netEquity)}</div>
+      <div className="font-mono text-2xl font-semibold text-ink">{money(account.netEquity, account.currency)}</div>
       <div className="mt-4 grid grid-cols-2 gap-y-3 text-[12px]">
-        <Metric label="Balance" value={money(account.balance)} />
+        <Metric label="Balance" value={money(account.balance, account.currency)} />
         <Metric
           label="Today's P/L"
-          value={`${pnlPositive ? "+" : ""}${money(account.todaysPnl)}`}
+          value={`${pnlPositive ? "+" : ""}${money(account.todaysPnl, account.currency)}`}
           tone={pnlPositive ? "bull" : "bear"}
         />
         <Metric label="Free Margin" value={money(account.freeMargin)} />
         <Metric label="Margin Level" value={`${account.marginLevel.toFixed(1)}%`} />
+        <Metric label="Leverage" value={`1:${account.leverage}`} />
+        <Metric label="Account" value={`${account.login} · ${account.server}`} />
+        <Metric label="Account Mode" value={account.tradeMode === 0 ? "Demo" : account.tradeMode === 2 ? "Real" : `Other (${account.tradeMode})`} />
+        <Metric label="Margin Mode" value={account.marginMode === 2 ? "Hedging" : account.marginMode === 0 ? "Netting" : `Other (${account.marginMode})`} />
+        <Metric label="Trading Permission" value={account.tradeAllowed && account.expertAllowed ? "Enabled" : "Disabled"} tone={account.tradeAllowed && account.expertAllowed ? "bull" : "bear"} />
       </div>
     </Panel>
   );
 }
 
-export function RiskCard({ risk, onResetPeakGuard }) {
+export function RiskCard({ risk, onResetPeakGuard, onResetConsecutiveLosses }) {
   const pct = Math.min(100, (risk.drawdownPct / risk.maxDrawdownCeilingPct) * 100);
   return (
     <Panel title="Risk Exposure · Live">
@@ -43,9 +48,11 @@ export function RiskCard({ risk, onResetPeakGuard }) {
       <div className="mt-4 grid grid-cols-2 gap-y-3 text-[12px]">
         <Metric label="Margin Utilized" value={`${risk.marginUtilizedPct.toFixed(1)}%`} />
         <Metric label="Open Positions" value={risk.openPositions} />
+        <Metric label="Per-symbol Cap" value={`${risk.maxPositionsPerSymbol} trade · ${risk.maxSymbolRiskPct.toFixed(2)}% risk`} />
         <Metric label="Max DD Ceiling" value={`${risk.maxDrawdownCeilingPct.toFixed(2)}%`} />
         <Metric label="Daily Loss Limit" value={`${risk.dailyLossCeilingPct.toFixed(2)}%`} />
         <Metric label="Trades Today" value={`${risk.tradesToday} / ${risk.maxTradesPerDay}`} />
+        <Metric label="Consecutive Losses" value={`${risk.consecutiveLosses} / ${risk.maxConsecutiveLosses}`} tone={risk.consecutiveLossHalted ? "bear" : "ink"} />
         <Metric label="Peak Guard" value={risk.peakDrawdownHalted ? "HALTED" : "ACTIVE"} tone={risk.peakDrawdownHalted ? "bear" : "bull"} />
       </div>
       {risk.peakDrawdownHalted && (
@@ -55,6 +62,15 @@ export function RiskCard({ risk, onResetPeakGuard }) {
           onClick={onResetPeakGuard}
         >
           Manually reset peak guard
+        </button>
+      )}
+      {risk.consecutiveLossHalted && (
+        <button
+          type="button"
+          className="mt-4 ml-2 rounded border border-bear/50 px-2 py-1 text-[10px] uppercase tracking-wider text-bear hover:bg-bear/10"
+          onClick={onResetConsecutiveLosses}
+        >
+          Reset loss streak after review
         </button>
       )}
     </Panel>

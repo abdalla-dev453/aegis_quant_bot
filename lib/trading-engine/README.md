@@ -24,7 +24,8 @@ Copy-Item .env.example .env
 2. Open MT5, log into your (ideally **demo**) account once manually so the
    terminal has cached the session.
 3. Set `MT5_LOGIN`, `MT5_PASSWORD`, `MT5_SERVER`, `MT5_EXPECTED_LOGIN`,
-   `MT5_EXPECTED_SERVER`, and `OPENAI_API_KEY` in `lib/trading-engine/.env`
+   `MT5_EXPECTED_SERVER`, `MT5_EXPECTED_CURRENCY`, `MT5_EXPECTED_LEVERAGE`,
+   `MT5_EXPECTED_SYMBOLS`, and `OPENAI_API_KEY` in `lib/trading-engine/.env`
    (don't hardcode them in `config.py`). The bot exits before
    connecting to MT5 if its OpenAI credential is missing.
    On Linux, set `MT5LINUX_ENABLED=1` only after the mt5linux bridge has been
@@ -39,6 +40,10 @@ Copy-Item .env.example .env
 5. Adjust `TRADING_SYMBOLS` and `RISK` in `config.py` to match your broker's
    symbol names (e.g. some brokers suffix `.a`, `EURUSD.pro`, etc.) and your
    real risk tolerance.
+   In live mode, `MT5_EXPECTED_SYMBOLS` must exactly match resolved broker
+   names. Startup and every new order check the account login, server,
+   demo/real mode, margin mode, currency, leverage, Algo Trading, and expert
+   permissions.
 6. Run:
 
    ```bash
@@ -67,20 +72,39 @@ and the Python trading loop.
 1. **Research harness is only an initial screen.** Run
    `scripts/backtest_python_strategy.py` with broker-specific candle and cost
    data, then validate using MT5 Strategy Tester. The harness omits news,
-   swaps, trailing stops, partial fills, and broker-specific execution.
-2. **Single-process, single-machine.** No distributed locking — don't run
-   two instances of `main.py` against the same account/magic number
-   simultaneously, or `max_concurrent_positions` accounting will race.
+   trailing stops, partial fills, and broker-specific execution. It accepts
+   signed long/short swap rates and triple-swap timing; those inputs must be
+   taken from the chosen broker's contract specification.
+2. **Single-machine execution.** A local OS lock prevents a second runner from
+   starting with the same lock path. This is not distributed locking; keep one
+   host/process owner per account and do not configure different lock paths for
+   processes that share an account/magic number.
 3. **No performance or broker evidence is included.** Risk and indicator
    defaults are unapproved starting values. Backtest and qualify each intended
    symbol on the selected broker before any funded account.
-4. Paper mode suppresses new entries and automatic trailing-stop modifications.
+4. **Entry time windows use UTC defaults.** Rollover/weekend blocks are now
+   enforced in source, but they are not derived from the broker's live session
+   schedule and have not been checked against server time or DST. Approve and
+   verify the exact schedule for each target symbol before demo qualification.
+5. **Consecutive-loss guard relies on broker deal history.** It aggregates
+   partial closes and persists position IDs to avoid counting twice. A history
+   outage pauses entries. Qualify this behavior against the broker's actual
+   history records before relying on it in a funded account.
+6. Paper mode suppresses new entries and automatic trailing-stop modifications.
    HALTED also disables automatic position management. The explicit,
    authenticated close-positions operator action remains available in either
    execution mode and submits broker market orders for bot-owned positions.
-5. The dashboard reports execution mode separately from RUNNING/PAUSED/HALTED
+7. The dashboard reports execution mode separately from RUNNING/PAUSED/HALTED
    operator control state. Re-arming HALTED through the dashboard requires
    confirmation; direct authenticated API control changes remain possible.
+8. The protected `/api/audit` endpoint exposes a local hash-chained JSONL
+   journal; the dashboard log shows recent audit events. Back up the journal
+   with the risk and control state files. Live startup blocks if hash-chain
+   verification fails. This does not replace off-host backups or a secured API.
+9. The dashboard's **Flatten account** action requires typing `CLOSE ENTIRE
+   ACCOUNT`; it pauses entries, cancels all pending orders, and attempts to
+   close every account position, including manual trades. Keep independent
+   broker access available if any close request fails.
 
 ## Architecture notes
 
@@ -121,14 +145,39 @@ before setting control to `RUNNING`. Protect and back up this file with other
 risk state. This is single-process local durability, not a distributed lock or
 a substitute for broker reconciliation.
 
+At each live process start, the engine checks the pinned account, terminal,
+resolved symbols, fresh H1 data and spread, and whether open positions and
+pending orders can be read. It compares broker tickets with the last durable
+`BROKER_SNAPSHOT_FILE`. Failed checks or ticket changes keep entries in
+`SAFE_MODE`/`PAUSED`; open positions are never reconstructed from local state.
+The dashboard shows recovery status. After reviewing broker history, use
+**Review broker state** with an evidence reference to acknowledge a changed
+snapshot, then explicitly re-arm. Re-arming reruns checks and refuses while
+recovery checks, unresolved order intents, or persistent loss latches remain.
+Position management continues while paused when MT5 is available. Keep the
+broker snapshot with the risk, control, intent, and audit files in protected
+durable storage.
+
+For Windows auto-start, run [`../../deploy/windows/Install-AegisRecovery.ps1`](../../deploy/windows/Install-AegisRecovery.ps1)
+from an elevated PowerShell session under the dedicated trading user. It
+creates a delayed MT5 logon task and an NSSM Python service with process
+restart. The target VPS still needs crash, network-loss, and reboot drills.
+
+Set `MAX_TICK_AGE_SECONDS` and `MIN_FREE_DISK_GB` for the target host. The
+protected `/api/health` check reports tick age and the lowest free space across
+the engine, log, and durable state filesystems. A stale tick or low disk returns
+HTTP 503 and the dashboard displays the current tick/disk readings. These
+thresholds need to reflect the broker's symbol sessions and VPS storage layout.
+
 ## Historical research
 
 Export separate H1 and H4 MT5 candles to CSV with `time,open,high,low,close`
 columns. Run `python scripts/backtest_python_strategy.py --help` from the
 repository root for required instrument cost inputs. The runner splits the
 history chronologically into development and out-of-sample windows, uses only
-closed candles, applies spread/slippage/commission, and assumes stop-first when
-both stop and target fall inside one bar. The resulting JSON is research
-evidence only; it is not a full-bot or MT5 Strategy Tester report. It omits LLM
-proposal sizing, portfolio checks, swaps, news, trailing management, and
-broker-specific order behavior.
+closed candles, applies spread/slippage/commission and signed long/short swap
+rates, and assumes stop-first when both stop and target fall inside one bar.
+Supply the broker's triple-swap weekday and rollover hour in UTC. The resulting
+JSON is research evidence only; it is not a full-bot or MT5 Strategy Tester
+report. It omits LLM proposal sizing, portfolio checks, news, trailing
+management, and broker-specific order behavior.

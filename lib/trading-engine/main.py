@@ -21,6 +21,8 @@ import socket
 import sys
 import threading
 import time
+from datetime import UTC, datetime
+from pathlib import Path
 
 import pandas as pd
 
@@ -55,6 +57,7 @@ from config import (
     TIMEFRAME_TRIGGER,
     TRADING_SYMBOLS,
 )
+from audit_log import append_audit_event, verify_audit_log
 from data_provider import (
     MT5ConnectionError,
     get_rates,
@@ -65,7 +68,7 @@ from data_provider import (
     resolved_symbol,
     shutdown_connection,
 )
-from execution import manage_trailing_stops, place_order
+from execution import manage_trailing_stops, place_order, sync_closed_trade_outcomes
 from intelligent_position_manager import IntelligentPositionManager
 from news_provider import get_latest_high_impact_news
 from portfolio_risk_manager import portfolio_risk_manager
@@ -74,11 +77,13 @@ from prediction_engine import (
     PricePredictionEngine,
     VolatilityForecaster,
 )
+from recovery import reconcile_after_restart, save_current_broker_snapshot
 from runtime_state import (
     add_log,
     control_state,
     record_order,
     record_proposal,
+    set_control,
     update,
 )
 from self_healing import data_quality_checker, self_healing_manager
@@ -90,6 +95,15 @@ from strategy import (
 )
 
 logger = logging.getLogger("trading_bot.main")
+_instance_lock_handle = None
+
+
+def _pause_entries_unless_halted(reason: str, source: str) -> None:
+    """A recovery fault must never undo an operator's stronger HALTED state."""
+    if control_state().get("status") == "HALTED":
+        logger.error("Keeping operator HALTED state; recovery issue: %s", reason)
+        return
+    set_control("PAUSED", reason=reason, source=source)
 
 # Initialize advanced systems
 prediction_engine = PricePredictionEngine()
@@ -104,6 +118,37 @@ def _systemd_notify(message: str) -> None:
         return
     with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notifier:
         notifier.sendto(message.encode(), notify_socket)
+
+
+def acquire_single_instance_lock() -> None:
+    """Keep a local OS lock for the process lifetime to prevent duplicate runners."""
+    global _instance_lock_handle
+    lock_path = os.getenv(
+        "INSTANCE_LOCK_FILE", str(Path(__file__).with_name(".aegis-trading-engine.lock"))
+    )
+    lock_handle = open(lock_path, "a+b")
+    lock_handle.seek(0)
+    if os.name == "nt":
+        import msvcrt
+
+        if lock_handle.read(1) == b"":
+            lock_handle.write(b"\0")
+            lock_handle.flush()
+        lock_handle.seek(0)
+        try:
+            msvcrt.locking(lock_handle.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError as exc:
+            lock_handle.close()
+            raise RuntimeError(f"Another trading-engine process holds {lock_path}") from exc
+    else:
+        import fcntl
+
+        try:
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            lock_handle.close()
+            raise RuntimeError(f"Another trading-engine process holds {lock_path}") from exc
+    _instance_lock_handle = lock_handle
 
 
 def notify_systemd(message: str) -> None:
@@ -177,6 +222,30 @@ class LastCandleTracker:
         self._last_seen[symbol] = candle_time
 
 
+def _entry_time_block_reason(now: datetime | None = None) -> str | None:
+    """Apply the configured UTC rollover and weekend no-entry windows."""
+    now = (now or datetime.now(UTC)).astimezone(UTC)
+    minute_of_day = now.hour * 60 + now.minute
+
+    if STRATEGY.enable_weekend_protection:
+        if now.weekday() == 4 and now.hour >= STRATEGY.weekend_close_friday_hour_utc:
+            return "configured Friday UTC close window"
+        if now.weekday() == 5:
+            return "configured weekend closure"
+        if now.weekday() == 6 and now.hour < STRATEGY.weekend_open_sunday_hour_utc:
+            return "configured Sunday UTC pre-open window"
+
+    if STRATEGY.enable_rollover_protection:
+        start = STRATEGY.rollover_start_minute_utc
+        end = STRATEGY.rollover_end_minute_utc
+        in_blackout = start <= minute_of_day < end if start < end else (
+            minute_of_day >= start or minute_of_day < end
+        )
+        if in_blackout:
+            return "configured daily UTC rollover window"
+    return None
+
+
 async def evaluate_symbol(symbol: str, tracker: LastCandleTracker) -> None:
     """Fetch data, check for a new closed H1 candle, and act on a fresh signal."""
     try:
@@ -195,6 +264,20 @@ async def evaluate_symbol(symbol: str, tracker: LastCandleTracker) -> None:
 
         if not tracker.is_new_candle(symbol, latest_candle_time):
             return  # already evaluated this candle; nothing to do yet
+
+        time_block = _entry_time_block_reason()
+        if time_block:
+            tracker.mark_seen(symbol, latest_candle_time)
+            record_proposal({
+                "symbol": symbol,
+                "action": "HOLD",
+                "status": "blocked",
+                "blocked_by": "entry_time_window",
+                "signal_reason": time_block,
+                "candle_time": latest_candle_time.isoformat(),
+            })
+            add_log("INFO", f"{symbol} entry evaluation skipped: {time_block}")
+            return
 
         df_h1, df_h4 = await asyncio.gather(
             asyncio.to_thread(compute_indicators, df_h1_raw),
@@ -395,8 +478,6 @@ async def evaluate_symbol(symbol: str, tracker: LastCandleTracker) -> None:
                 adjusted_volume = vol_adjustment.adjusted_size
                 logger.info(f"{symbol} volume adjusted: {proposal.volume} -> {adjusted_volume} ({vol_adjustment.reason})")
 
-            record_proposal(proposal_record)
-
             audit_context = {
                 "signal_id": hashlib.sha256(
                     f"{symbol.upper()}|{latest_candle_time.isoformat()}|{direction.value}".encode()
@@ -429,13 +510,51 @@ async def evaluate_symbol(symbol: str, tracker: LastCandleTracker) -> None:
                         "status": "filled",
                     }
                 )
+            if result and result.get("paper"):
+                proposal_record["status"] = "paper_preflight_passed"
+            elif result:
+                proposal_record["status"] = "order_filled"
+            else:
+                proposal_record["status"] = "blocked_or_rejected"
+                proposal_record["blocked_by"] = "execution_preflight_or_broker"
+            proposal_record["signal_id"] = audit_context["signal_id"]
+            record_proposal(proposal_record)
         else:
             record_proposal(proposal_record)
 
+    except OSError as e:
+        logger.exception("%s: local persistence failure during signal evaluation", symbol)
+        try:
+            append_audit_event("signal_evaluation_failure", {"symbol": symbol, "error": str(e)[:500], "kind": "persistence"})
+        except OSError:
+            logger.critical("Could not write the signal persistence failure to audit", exc_info=True)
+        if EXECUTION.live_orders_enabled:
+            try:
+                _pause_entries_unless_halted(f"Local audit/state persistence failure: {e}", "PERSISTENCE_FAILURE")
+            except OSError:
+                logger.critical("Could not persist pause after local persistence failure", exc_info=True)
     except MT5ConnectionError as e:
         logger.error("%s: connection error during evaluation: %s", symbol, e)
-    except Exception:
+        try:
+            append_audit_event("signal_evaluation_failure", {"symbol": symbol, "error": str(e)[:500], "kind": "mt5_connection"})
+        except OSError:
+            logger.critical("Could not write the MT5 signal failure to audit", exc_info=True)
+            if EXECUTION.live_orders_enabled:
+                try:
+                    _pause_entries_unless_halted("Audit journal unavailable during MT5 failure", "AUDIT_FAILURE")
+                except OSError:
+                    logger.critical("Could not persist audit failure pause", exc_info=True)
+    except Exception as exc:
         logger.exception("%s: unexpected error during evaluation", symbol)
+        try:
+            append_audit_event("signal_evaluation_failure", {"symbol": symbol, "error": str(exc)[:500], "kind": "unexpected"})
+        except OSError:
+            logger.critical("Could not write the signal failure to audit", exc_info=True)
+            if EXECUTION.live_orders_enabled:
+                try:
+                    _pause_entries_unless_halted("Audit journal unavailable during signal failure", "AUDIT_FAILURE")
+                except OSError:
+                    logger.critical("Could not persist audit failure pause", exc_info=True)
 
 
 class ErrorBackoff:
@@ -470,6 +589,18 @@ async def trading_loop(stop_event: asyncio.Event) -> None:
             break
 
         had_error = False
+        if EXECUTION.live_orders_enabled and not stop_event.is_set():
+            try:
+                await asyncio.to_thread(sync_closed_trade_outcomes)
+            except Exception as exc:
+                had_error = True
+                reason = f"Broker close-history reconciliation failed; new entries paused: {exc}"
+                logger.exception(reason)
+                try:
+                    _pause_entries_unless_halted(reason, "DEAL_HISTORY_RECONCILIATION")
+                except OSError:
+                    logger.critical("Could not persist reconciliation pause", exc_info=True)
+
         if not stop_event.is_set():
             results = await asyncio.gather(
                 *(
@@ -494,6 +625,8 @@ async def trading_loop(stop_event: asyncio.Event) -> None:
 
         try:
             await asyncio.to_thread(manage_trailing_stops)
+            if EXECUTION.live_orders_enabled:
+                await asyncio.to_thread(save_current_broker_snapshot)
             
             # Intelligent position management
             if ADVANCED_RISK.enable_portfolio_risk:
@@ -526,8 +659,18 @@ async def trading_loop(stop_event: asyncio.Event) -> None:
             logger.error("Position management failed: %s", e)
             # Attempt self-healing
             self_healing_manager.diagnose_and_recover(e, {"component": "position_management"})
+            if EXECUTION.live_orders_enabled:
+                try:
+                    _pause_entries_unless_halted(f"Broker unavailable during management: {e}", "BROKER_DISCONNECT")
+                except OSError:
+                    logger.critical("Could not persist broker-disconnect pause", exc_info=True)
         except Exception:
             logger.exception("Unexpected error while managing positions")
+            if EXECUTION.live_orders_enabled:
+                try:
+                    _pause_entries_unless_halted("Position management failed; entries paused pending recovery", "POSITION_MANAGEMENT_FAILURE")
+                except OSError:
+                    logger.critical("Could not persist position-management failure pause", exc_info=True)
 
         notify_systemd("WATCHDOG=1")
 
@@ -559,12 +702,18 @@ async def trading_loop(stop_event: asyncio.Event) -> None:
 
 
 async def main() -> None:
+    acquire_single_instance_lock()
     setup_logging()
     try:
         validate_ai_configuration()
         EXECUTION.validate()
         DEPLOYMENT.validate()
         RISK.validate()
+        STRATEGY.validate()
+        audit_valid, audit_events, audit_error = verify_audit_log()
+        if not audit_valid and EXECUTION.live_orders_enabled:
+            raise ValueError(f"Audit journal integrity failure; live startup blocked: {audit_error}")
+        logger.info("Audit journal integrity: valid=%s events=%d", audit_valid, audit_events)
         
         # Validate live trading requirements
         if EXECUTION.live_orders_enabled:
@@ -584,23 +733,53 @@ async def main() -> None:
     )
 
     start_dashboard_api()
-    notify_systemd("READY=1")
     
     # Initialize MT5 connection
     try:
-        initialize_connection()
-        resolve_and_validate_symbols()
-        update(connected=True)
-        logger.info("MT5 connection established and symbols validated")
-    except MT5ConnectionError as e:
-        if EXECUTION.live_orders_enabled:
-            logger.critical("Live mode requires MT5 connection at startup: %s", e)
-            raise SystemExit(1) from e
-        logger.warning("MT5 unavailable at startup (paper mode); will retry in loop: %s", e)
+        delay = 5.0
+        while True:
+            try:
+                initialize_connection()
+                resolve_and_validate_symbols()
+                update(connected=True)
+                logger.info("MT5 connection established and symbols validated")
+                break
+            except MT5ConnectionError as e:
+                if not EXECUTION.live_orders_enabled:
+                    logger.warning("MT5 unavailable at startup (paper mode); will retry in loop: %s", e)
+                    break
+                reason = f"Waiting for MT5/broker before restart recovery: {e}"
+                logger.error(reason)
+                update(connected=False, recovery={"ready": False, "mode": "SAFE_MODE", "reason": reason})
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 60.0)
+        terminal_ready = False
+        if mt5 is not None:
+            try:
+                with mt5_operation_lock():
+                    terminal_ready = mt5.terminal_info() is not None
+            except Exception:
+                logger.debug("MT5 terminal readiness probe failed", exc_info=True)
+        if terminal_ready:
+            recovery = await asyncio.to_thread(reconcile_after_restart)
+            if not recovery["ready"]:
+                reason = recovery.get("reason") or "Startup recovery checks did not pass"
+                logger.error("Startup remains in SAFE_MODE: %s", reason)
+                try:
+                    _pause_entries_unless_halted(reason, "STARTUP_RECOVERY")
+                except OSError:
+                    logger.critical("Could not persist startup recovery pause", exc_info=True)
+            else:
+                logger.info("Restart reconciliation passed; operator re-arm is still required")
+        notify_systemd("READY=1")
     except Exception as e:
-        logger.error("Unexpected error during MT5 initialization: %s", e)
+        logger.exception("Startup recovery could not complete")
         if EXECUTION.live_orders_enabled:
-            raise SystemExit(1) from e
+            try:
+                _pause_entries_unless_halted(f"Startup recovery failed: {e}", "STARTUP_RECOVERY")
+            except OSError:
+                logger.critical("Could not persist recovery failure pause", exc_info=True)
+        notify_systemd("READY=1")
 
     stop_event = asyncio.Event()
 
