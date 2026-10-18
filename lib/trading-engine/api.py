@@ -264,6 +264,8 @@ def health() -> JSONResponse:
     last_candle_age_seconds = None
     last_tick_age_seconds = None
     terminal_info_str = None
+    market_checks: dict[str, dict[str, Any]] = {}
+    spread_ok = False
 
     try:
         with mt5_operation_lock():
@@ -281,19 +283,45 @@ def health() -> JSONResponse:
                             and bool(getattr(account_info, "trade_expert", False))
                         )
                     )
-                primary = resolved_symbol(TRADING_SYMBOLS[0].name)
-                rates = mt5.copy_rates_from_pos(primary, mt5.TIMEFRAME_H1, 1, 1)
-                if rates is not None and len(rates) > 0:
-                    last_candle_age_seconds = time_mod.time() - rates[0]["time"]
-                    data_fresh = (
-                        0
-                        <= last_candle_age_seconds
-                        <= DEPLOYMENT.max_candle_age_seconds
+                all_candles_fresh = True
+                all_ticks_fresh = True
+                all_spreads_ok = True
+                for configured_symbol in TRADING_SYMBOLS:
+                    symbol = resolved_symbol(configured_symbol.name)
+                    symbol_info = mt5.symbol_info(symbol)
+                    rates = mt5.copy_rates_from_pos(symbol, mt5.TIMEFRAME_H1, 1, 1)
+                    tick = mt5.symbol_info_tick(symbol)
+                    candle_age = (
+                        time_mod.time() - rates[0]["time"]
+                        if rates is not None and len(rates) > 0 else None
                     )
-                tick = mt5.symbol_info_tick(primary)
-                if tick is not None and getattr(tick, "time", 0):
-                    last_tick_age_seconds = time_mod.time() - tick.time
-                    tick_fresh = 0 <= last_tick_age_seconds <= DEPLOYMENT.max_tick_age_seconds
+                    tick_age = (
+                        time_mod.time() - tick.time
+                        if tick is not None and getattr(tick, "time", 0) else None
+                    )
+                    spread_points = None
+                    if symbol_info is not None and tick is not None and float(getattr(symbol_info, "point", 0) or 0) > 0:
+                        spread_points = (float(tick.ask) - float(tick.bid)) / float(symbol_info.point)
+                    candle_ok = candle_age is not None and 0 <= candle_age <= DEPLOYMENT.max_candle_age_seconds
+                    tick_ok = tick_age is not None and 0 <= tick_age <= DEPLOYMENT.max_tick_age_seconds
+                    symbol_spread_ok = spread_points is not None and 0 <= spread_points <= RISK.max_spread_points
+                    market_checks[symbol] = {
+                        "candle_age_seconds": candle_age,
+                        "tick_age_seconds": tick_age,
+                        "spread_points": spread_points,
+                        "candle_fresh": candle_ok,
+                        "tick_fresh": tick_ok,
+                        "spread_ok": symbol_spread_ok,
+                    }
+                    all_candles_fresh = all_candles_fresh and candle_ok
+                    all_ticks_fresh = all_ticks_fresh and tick_ok
+                    all_spreads_ok = all_spreads_ok and symbol_spread_ok
+                    if symbol == resolved_symbol(TRADING_SYMBOLS[0].name):
+                        last_candle_age_seconds = candle_age
+                        last_tick_age_seconds = tick_age
+                data_fresh = all_candles_fresh
+                tick_fresh = all_ticks_fresh
+                spread_ok = all_spreads_ok
     except Exception:
         logger.debug("Health check could not inspect MT5", exc_info=True)
 
@@ -302,7 +330,7 @@ def health() -> JSONResponse:
     except Exception as exc:
         disk_status = {"ok": False, "error": str(exc)}
 
-    healthy = connected and mt5_healthy and data_fresh and tick_fresh and trade_permissions_ok and disk_status["ok"]
+    healthy = connected and mt5_healthy and data_fresh and tick_fresh and spread_ok and trade_permissions_ok and disk_status["ok"]
     MT5_CONNECTED.set(1.0 if mt5_healthy else 0.0)
     if last_candle_age_seconds is not None:
         MT5_LAST_CANDLE_AGE.set(last_candle_age_seconds)
@@ -312,6 +340,9 @@ def health() -> JSONResponse:
         "mt5_healthy": mt5_healthy,
         "data_fresh": data_fresh,
         "tick_fresh": tick_fresh,
+        "spread_ok": spread_ok,
+        "max_spread_points": RISK.max_spread_points,
+        "market_checks": market_checks,
         "trade_permissions_ok": trade_permissions_ok,
         "terminal": terminal_info_str,
         "last_candle_age_seconds": last_candle_age_seconds,
