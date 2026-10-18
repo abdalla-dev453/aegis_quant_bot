@@ -70,7 +70,13 @@ export default function BotStatusPanel({
       </div>
       <div className="mt-3 flex flex-wrap gap-x-5 gap-y-1 border-t border-border pt-3 font-mono text-[10px]" aria-label="Runtime health checks">
         <span className={health?.mt5_healthy ? "text-bull" : "text-bear"}>MT5 {health?.mt5_healthy ? "CONNECTED" : "OFFLINE"}</span>
-        <span className={health?.tick_fresh ? "text-bull" : "text-warn"}>Tick {health?.last_tick_age_seconds == null ? "UNKNOWN" : `${Math.max(0, Math.round(health.last_tick_age_seconds))}s`} / {health?.max_tick_age_seconds ?? "--"}s</span>
+        <span className={health?.data_fresh ? "text-bull" : "text-warn"}>H1 data {health?.data_fresh ? "FRESH" : "STALE / UNKNOWN"}</span>
+        <span className={health?.tick_fresh ? "text-bull" : "text-warn"}>Ticks {health?.tick_fresh ? "FRESH" : "STALE / UNKNOWN"}</span>
+        {Object.entries(health?.market_checks ?? {}).map(([symbol, check]) => (
+          <span key={symbol} className={check.spread_ok ? "text-bull" : "text-bear"}>
+            {symbol} spread {check.spread_points == null ? "UNKNOWN" : `${check.spread_points.toFixed(1)} / ${health?.max_spread_points ?? "--"} pts`}
+          </span>
+        ))}
         <span className={health?.disk?.ok ? "text-bull" : "text-bear"}>Disk {health?.disk?.free_gb == null ? "UNKNOWN" : `${health.disk.free_gb} GB free`} / {health?.disk?.minimum_free_gb ?? "--"} GB</span>
       </div>
     </Panel>

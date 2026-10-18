@@ -164,9 +164,11 @@ creates a delayed MT5 logon task and an NSSM Python service with process
 restart. The target VPS still needs crash, network-loss, and reboot drills.
 
 Set `MAX_TICK_AGE_SECONDS` and `MIN_FREE_DISK_GB` for the target host. The
-protected `/api/health` check reports tick age and the lowest free space across
-the engine, log, and durable state filesystems. A stale tick or low disk returns
-HTTP 503 and the dashboard displays the current tick/disk readings. These
+protected `/api/health` check reports per-symbol H1 candle age, tick age, and
+spread against the configured spread limit, plus the lowest free space across
+the engine, log, and durable state filesystems. A stale candle/tick, excessive
+spread, unavailable live trading permission, or low disk returns HTTP 503 and
+the dashboard displays the current readings. These
 thresholds need to reflect the broker's symbol sessions and VPS storage layout.
 
 ## Historical research
