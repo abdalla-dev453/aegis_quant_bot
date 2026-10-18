@@ -13,6 +13,9 @@ import Footer from "../components/Footer.jsx";
 import { useBotFeed } from "../lib/useBotFeed.js";
 import {
   closeBotPositions,
+  flattenEntireAccount,
+  acknowledgeBrokerRecovery,
+  resetConsecutiveLossGuard,
   resetPeakDrawdownGuard,
   setControl as setTradingControl,
 } from "../lib/botFeed.js";
@@ -25,7 +28,7 @@ import {
 } from "../components/SkeletonLoaders.jsx";
 
 export default function Dashboard() {
-  const { account, risk, performance, confluence, calendar, control, settings, proposals, orders, tradeAnalysis, positions, priceSeries, logs, connected, loading } = useBotFeed();
+  const { account, risk, performance, confluence, calendar, control, recovery, health, settings, proposals, orders, tradeAnalysis, positions, priceSeries, logs, connected, loading } = useBotFeed();
 
   const totalFloat = positions.reduce((sum, p) => sum + p.pnl, 0);
   const today = new Date().toLocaleDateString("en-US", { year: "numeric", month: "short", day: "2-digit" });
@@ -36,7 +39,22 @@ export default function Dashboard() {
       console.error("Unable to reset peak drawdown guard", error);
     }
   };
+  const resetLossStreak = async () => {
+    const evidence = window.prompt("Enter the broker-history review reference before resetting the consecutive-loss guard:");
+    if (!evidence) return;
+    try {
+      await resetConsecutiveLossGuard(evidence.trim());
+    } catch (error) {
+      console.error("Unable to reset consecutive-loss guard", error);
+      window.alert(error.message ?? "Unable to reset the consecutive-loss guard.");
+    }
+  };
   const closeManagedPositions = async () => closeBotPositions();
+  const acknowledgeRecovery = async () => {
+    const evidence = window.prompt("Review the broker's current open positions and pending orders. Enter the reconciliation evidence reference to acknowledge the displayed broker state:");
+    if (!evidence) return;
+    await acknowledgeBrokerRecovery(evidence.trim());
+  };
 
   return (
     <div className="flex h-full flex-1 flex-col overflow-hidden">
@@ -44,8 +62,12 @@ export default function Dashboard() {
         title="Command Dashboard"
         subtitle={`${today} · ${connected ? "Feed Connected" : "Feed Offline"} · Execution: ${settings.tradingMode} · Control: ${control?.status ?? "UNKNOWN"}`}
         control={control}
+        recovery={recovery}
+        onAcknowledgeRecovery={acknowledgeRecovery}
         onCloseAll={closeManagedPositions}
         closeAllDisabled={risk.openPositions === 0}
+        onFlattenAccount={flattenEntireAccount}
+        flattenDisabled={!connected}
         setControl={setTradingControl}
       />
 
@@ -54,6 +76,7 @@ export default function Dashboard() {
           account={account}
           risk={risk}
           control={control}
+          health={health}
           proposals={proposals}
           orders={orders}
           logs={logs}
@@ -70,7 +93,7 @@ export default function Dashboard() {
           {loading.risk ? (
             <SkeletonStatCard />
           ) : (
-            <RiskCard risk={risk} onResetPeakGuard={resetPeakGuard} />
+          <RiskCard risk={risk} onResetPeakGuard={resetPeakGuard} onResetConsecutiveLosses={resetLossStreak} />
           )}
           {loading.performance ? (
             <SkeletonStatCard />

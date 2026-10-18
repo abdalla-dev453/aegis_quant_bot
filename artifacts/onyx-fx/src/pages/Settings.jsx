@@ -172,6 +172,8 @@ export default function Settings() {
                 label="Max positions"
                 value={settings.maxConcurrentPositions}
               />
+              <Row label="Maximum tick age" value={`${settings.maxTickAgeSeconds} seconds`} />
+              <Row label="Minimum free disk" value={`${settings.minFreeDiskGb} GB`} />
               <Row label="Magic number" value={settings.magicNumber} />
             </div>
           ) : (

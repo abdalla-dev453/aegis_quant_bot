@@ -64,6 +64,11 @@ class MT5Credentials:
     expected_server: str | None = os.getenv("MT5_EXPECTED_SERVER") or None
     expected_trade_mode: str = os.getenv("MT5_EXPECTED_TRADE_MODE", "demo").lower()
     expected_margin_mode: str = os.getenv("MT5_EXPECTED_MARGIN_MODE", "hedging").lower()
+    expected_currency: str | None = os.getenv("MT5_EXPECTED_CURRENCY") or None
+    expected_leverage: int | None = _env_int("MT5_EXPECTED_LEVERAGE", 0) or None
+    expected_symbols: tuple[str, ...] = tuple(
+        symbol.strip() for symbol in os.getenv("MT5_EXPECTED_SYMBOLS", "").split(",") if symbol.strip()
+    )
 
     def is_configured(self) -> bool:
         return bool(self.login and self.password and self.server)
@@ -84,6 +89,12 @@ class MT5Credentials:
             raise ValueError("MT5_EXPECTED_TRADE_MODE must be 'demo' or 'real'")
         if self.expected_margin_mode not in {"hedging", "netting"}:
             raise ValueError("MT5_EXPECTED_MARGIN_MODE must be 'hedging' or 'netting'")
+        if not self.expected_currency:
+            raise ValueError("Live trading requires MT5_EXPECTED_CURRENCY")
+        if self.expected_leverage is None or self.expected_leverage <= 0:
+            raise ValueError("Live trading requires a positive MT5_EXPECTED_LEVERAGE")
+        if not self.expected_symbols:
+            raise ValueError("Live trading requires exact comma-separated MT5_EXPECTED_SYMBOLS")
 
 
 # -------------------------------------------------------
@@ -146,6 +157,8 @@ class DeploymentConfig:
         if origin.strip()
     )
     max_candle_age_seconds: int = _env_int("MAX_CANDLE_AGE_SECONDS", 7200)
+    max_tick_age_seconds: int = _env_int("MAX_TICK_AGE_SECONDS", 60)
+    min_free_disk_gb: float = _env_float("MIN_FREE_DISK_GB", 5.0)
 
     def validate(self) -> None:
         from urllib.parse import urlparse
@@ -155,6 +168,10 @@ class DeploymentConfig:
             raise ValueError("API_PORT must be between 1 and 65535")
         if self.max_candle_age_seconds <= 0:
             raise ValueError("MAX_CANDLE_AGE_SECONDS must be greater than zero")
+        if self.max_tick_age_seconds <= 0:
+            raise ValueError("MAX_TICK_AGE_SECONDS must be greater than zero")
+        if not math.isfinite(self.min_free_disk_gb) or self.min_free_disk_gb <= 0:
+            raise ValueError("MIN_FREE_DISK_GB must be a finite positive number")
         if os.getenv("TRADING_MODE", "paper").lower() == "live" and not os.getenv("API_TOKEN"):
             raise ValueError("API_TOKEN is required for live trading")
         if not self.cors_origins or any(origin == "*" or urlparse(origin).scheme not in {"http", "https"} or not urlparse(origin).netloc for origin in self.cors_origins):
@@ -218,6 +235,8 @@ class RiskConfig:
     trailing_trigger_rr: float = _env_float("TRAILING_TRIGGER_RR", 1.0)  # start trailing once trade hits 1:1 RR
     trailing_atr_multiplier: float = _env_float("TRAILING_ATR_MULTIPLIER", 1.0)  # trailing distance once triggered
     max_concurrent_positions: int = _env_int("MAX_CONCURRENT_POSITIONS", 3)
+    max_positions_per_symbol: int = _env_int("MAX_POSITIONS_PER_SYMBOL", 1)
+    max_symbol_risk_pct: float = _env_float("MAX_SYMBOL_RISK_PCT", 1.5)
     max_aggregate_risk_pct: float = _env_float("MAX_AGGREGATE_RISK_PCT", 3.0)
     max_spread_points: float = _env_float("MAX_SPREAD_POINTS", 50.0)
     max_stop_atr_multiplier: float = _env_float("MAX_STOP_ATR_MULTIPLIER", 3.0)
@@ -225,6 +244,7 @@ class RiskConfig:
     max_reward_risk_ratio: float = _env_float("MAX_REWARD_RISK_RATIO", 5.0)
     magic_number: int = 990011
     deviation_points: int = _env_int("DEVIATION_POINTS", 20)  # max slippage tolerance
+    commission_per_lot_per_side: float = _env_float("COMMISSION_PER_LOT_PER_SIDE", 0.0)
     max_consecutive_losses: int = _env_int("MAX_CONSECUTIVE_LOSSES", 5)  # halt entries after N consecutive losses
 
     def validate(self) -> None:
@@ -239,10 +259,12 @@ class RiskConfig:
             "TRAILING_TRIGGER_RR": self.trailing_trigger_rr,
             "TRAILING_ATR_MULTIPLIER": self.trailing_atr_multiplier,
             "MAX_AGGREGATE_RISK_PCT": self.max_aggregate_risk_pct,
+            "MAX_SYMBOL_RISK_PCT": self.max_symbol_risk_pct,
             "MAX_SPREAD_POINTS": self.max_spread_points,
             "MAX_STOP_ATR_MULTIPLIER": self.max_stop_atr_multiplier,
             "MIN_REWARD_RISK_RATIO": self.min_reward_risk_ratio,
             "MAX_REWARD_RISK_RATIO": self.max_reward_risk_ratio,
+            "COMMISSION_PER_LOT_PER_SIDE": self.commission_per_lot_per_side,
         }
         for name, value in float_settings.items():
             if not math.isfinite(value):
@@ -253,18 +275,25 @@ class RiskConfig:
             "MAX_WEEKLY_LOSS_PCT": self.max_weekly_loss_pct,
             "MAX_DRAWDOWN_FROM_PEAK_PCT": self.max_drawdown_from_peak_pct,
             "MAX_AGGREGATE_RISK_PCT": self.max_aggregate_risk_pct,
+            "MAX_SYMBOL_RISK_PCT": self.max_symbol_risk_pct,
         }
         for name, value in percentages.items():
             if not 0.0 < value <= 100.0:
                 raise ValueError(f"{name} must be greater than 0 and at most 100")
         if self.max_trades_per_day < 1:
             raise ValueError("MAX_TRADES_PER_DAY must be at least 1")
+        if self.max_consecutive_losses < 1:
+            raise ValueError("MAX_CONSECUTIVE_LOSSES must be at least 1")
         if self.max_concurrent_positions < 1:
             raise ValueError("MAX_CONCURRENT_POSITIONS must be at least 1")
+        if self.max_positions_per_symbol < 1:
+            raise ValueError("MAX_POSITIONS_PER_SYMBOL must be at least 1")
         if self.max_spread_points <= 0:
             raise ValueError("MAX_SPREAD_POINTS must be greater than zero")
         if self.max_aggregate_risk_pct < self.risk_per_trade_pct:
             raise ValueError("MAX_AGGREGATE_RISK_PCT must be at least RISK_PER_TRADE_PCT")
+        if self.max_symbol_risk_pct < self.risk_per_trade_pct:
+            raise ValueError("MAX_SYMBOL_RISK_PCT must be at least RISK_PER_TRADE_PCT")
         if self.max_stop_atr_multiplier <= 0:
             raise ValueError("MAX_STOP_ATR_MULTIPLIER must be greater than zero")
         if self.min_reward_risk_ratio <= 0 or self.max_reward_risk_ratio < self.min_reward_risk_ratio:
@@ -281,6 +310,8 @@ class RiskConfig:
             raise ValueError("Trailing-stop multipliers must not be negative")
         if self.deviation_points < 0:
             raise ValueError("DEVIATION_POINTS must not be negative")
+        if self.commission_per_lot_per_side < 0:
+            raise ValueError("COMMISSION_PER_LOT_PER_SIDE must not be negative")
 
 
 @dataclass(frozen=True)
@@ -292,6 +323,8 @@ class ExecutionConfig:
     def validate(self) -> None:
         if self.mode not in {"paper", "live"}:
             raise ValueError("TRADING_MODE must be either 'paper' or 'live'.")
+        if self.live_orders_enabled and os.getenv("COMMISSION_PER_LOT_PER_SIDE") is None:
+            raise ValueError("Live trading requires an explicit COMMISSION_PER_LOT_PER_SIDE value (use 0 only if broker commission is zero).")
 
     @property
     def live_orders_enabled(self) -> bool:
@@ -326,6 +359,22 @@ class StrategyConfig:
     enable_weekend_protection: bool = os.getenv("ENABLE_WEEKEND_PROTECTION", "true").lower() == "true"
     weekend_close_friday_hour_utc: int = 21        # 21:00 UTC Friday
     weekend_open_sunday_hour_utc: int = 22         # 22:00 UTC Sunday
+
+    def validate(self) -> None:
+        for name, minute in (
+            ("ROLLOVER_START_MINUTE_UTC", self.rollover_start_minute_utc),
+            ("ROLLOVER_END_MINUTE_UTC", self.rollover_end_minute_utc),
+        ):
+            if not 0 <= minute < 24 * 60:
+                raise ValueError(f"{name} must be between 0 and 1439")
+        if self.rollover_start_minute_utc == self.rollover_end_minute_utc:
+            raise ValueError("Rollover blackout start and end must differ")
+        for name, hour in (
+            ("WEEKEND_CLOSE_FRIDAY_HOUR_UTC", self.weekend_close_friday_hour_utc),
+            ("WEEKEND_OPEN_SUNDAY_HOUR_UTC", self.weekend_open_sunday_hour_utc),
+        ):
+            if not 0 <= hour <= 23:
+                raise ValueError(f"{name} must be between 0 and 23")
 
 
 # ---------------------------------------------------------------

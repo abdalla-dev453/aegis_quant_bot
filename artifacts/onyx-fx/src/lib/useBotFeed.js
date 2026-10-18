@@ -12,8 +12,8 @@ import * as feed from "./botFeed.js";
 
 // Empty but shape-correct initial states (mirrors server/models.py).
 const EMPTY = {
-  account: { netEquity: 0, balance: 0, todaysPnl: 0, freeMargin: 0, marginLevel: 0 },
-  risk: { drawdownPct: 0, maxDrawdownCeilingPct: 5.0, dailyLossCeilingPct: 4.0, marginUtilizedPct: 0, openPositions: 0, tradesToday: 0, maxTradesPerDay: 0, peakDrawdownHalted: false, riskPerTradePct: null },
+  account: { netEquity: 0, balance: 0, todaysPnl: 0, freeMargin: 0, marginLevel: 0, login: "", server: "", currency: "USD", leverage: 0, tradeAllowed: false, expertAllowed: false },
+  risk: { drawdownPct: 0, maxDrawdownCeilingPct: 5.0, dailyLossCeilingPct: 4.0, marginUtilizedPct: 0, openPositions: 0, maxPositionsPerSymbol: 0, maxSymbolRiskPct: 0, tradesToday: 0, maxTradesPerDay: 0, consecutiveLosses: 0, maxConsecutiveLosses: 0, consecutiveLossHalted: false, peakDrawdownHalted: false, dailyLossHalted: false, weeklyLossHalted: false, riskPerTradePct: null },
   performance: { winRatePct: 0, profitFactor: 0, totalTrades: 0, avgWin: 0, avgLoss: 0 },
   confluence: { composite: 0, label: "NEUTRAL", technical: 0, sentiment: 0, momentum: 0 },
   calendar: { autoHaltActive: false, autoHaltEtaSeconds: 0, nextEvent: null },
@@ -31,6 +31,8 @@ const INTEGRALS = [
   ["confluence", feed.fetchConfluence, 3000],
   ["calendar", feed.fetchCalendar, 5000],
   ["control", feed.fetchControl, 3000],
+  ["recovery", feed.fetchRecovery, 5000],
+  ["health", feed.fetchHealth, 5000],
   ["settings", feed.fetchSettings, 15000],
   ["tradeAnalysis", feed.fetchTradeAnalysis, 10000],
 ];
@@ -42,6 +44,8 @@ export function useBotFeed() {
   const [confluence, setConfluence] = useState(EMPTY.confluence);
   const [calendar, setCalendar] = useState(EMPTY.calendar);
   const [control, setControl] = useState(EMPTY.control);
+  const [recovery, setRecovery] = useState({ ready: false, mode: "SAFE_MODE", reason: "Recovery status unavailable" });
+  const [health, setHealth] = useState({ ok: false, mt5_healthy: false, tick_fresh: false, disk: { ok: false } });
   const [settings, setSettings] = useState(EMPTY.settings);
   const [proposals, setProposals] = useState([]);
   const [orders, setOrders] = useState([]);
@@ -80,6 +84,8 @@ export function useBotFeed() {
         confluence: setConfluence,
         calendar: setCalendar,
         control: setControl,
+        recovery: setRecovery,
+        health: setHealth,
         settings: setSettings,
         tradeAnalysis: setTradeAnalysis,
       }[key];
@@ -152,5 +158,5 @@ export function useBotFeed() {
     return () => timers.forEach(clearInterval);
   }, []);
 
-  return { account, risk, performance, confluence, calendar, control, settings, proposals, orders, tradeAnalysis, positions, priceSeries, equityCurve, logs, connected, loading };
+  return { account, risk, performance, confluence, calendar, control, recovery, health, settings, proposals, orders, tradeAnalysis, positions, priceSeries, equityCurve, logs, connected, loading };
 }
