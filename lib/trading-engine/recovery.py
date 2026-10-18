@@ -187,7 +187,7 @@ def reconcile_after_restart(acknowledge_broker_changes: bool = False) -> dict[st
     except Exception as exc:
         result = {
             "ready": False, "mode": "SAFE_MODE", "checked_at": datetime.now(UTC).isoformat(),
-            "checks": checks, "reason": str(exc),
+            "checks": checks, "reason": "Internal recovery check failure",
         }
         logger.exception("Restart recovery checks failed; keeping entries paused")
     update(recovery=result)
