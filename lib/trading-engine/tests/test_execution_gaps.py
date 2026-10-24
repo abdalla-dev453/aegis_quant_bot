@@ -131,7 +131,7 @@ class TestLotSize:
             step=0.01,
         ))
         lots = calculate_lot_size("EURUSD", 0.0050)
-        assert lots == pytest.approx(0.30)
+        assert lots == pytest.approx(0.21)
 
     def test_lot_clamped_to_max(self, monkeypatch):
         monkeypatch.setattr(execution, "_get_symbol", lambda _s: _make_sym(

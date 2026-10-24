@@ -144,7 +144,7 @@ def test_place_order_respects_runtime_control(monkeypatch) -> None:
         symbol_info=lambda _: SimpleNamespace(digits=5, volume_min=0.01, volume_max=100, trade_stops_level=10, trade_freeze_level=0, trade_mode=True),
     ))
     monkeypatch.setattr(execution, "ensure_connected", lambda: None)
-    monkeypatch.setattr(execution, "get_account_equity", lambda: 1000.0)
+    monkeypatch.setattr(execution, "get_account_equity", lambda: 10000.0)
     monkeypatch.setattr(execution, "get_open_positions", lambda **_: [])
     monkeypatch.setattr(execution, "calculate_lot_size", lambda *a, **k: 0.1)
     monkeypatch.setattr(execution, "calculate_sl_tp", lambda *a, **k: (1.099, 1.102))
@@ -183,8 +183,8 @@ def test_place_order_respects_runtime_control(monkeypatch) -> None:
 
 def test_close_bot_positions_reports_broker_results(monkeypatch) -> None:
     positions = [
-        SimpleNamespace(ticket=11, symbol="EURUSD", volume=0.1, type=0),
-        SimpleNamespace(ticket=12, symbol="GBPUSD", volume=0.2, type=1),
+        SimpleNamespace(ticket=11, symbol="EURUSD", volume=0.1, type=0, magic=execution.RISK.magic_number),
+        SimpleNamespace(ticket=12, symbol="GBPUSD", volume=0.2, type=1, magic=execution.RISK.magic_number),
     ]
     requests = []
     results = iter((
@@ -202,6 +202,7 @@ def test_close_bot_positions_reports_broker_results(monkeypatch) -> None:
         ORDER_FILLING_IOC=0,
         TRADE_RETCODE_DONE=100,
         TRADE_RETCODE_DONE_PARTIAL=101,
+        positions_get=lambda: positions,
         symbol_info_tick=lambda _: SimpleNamespace(bid=1.1, ask=1.2),
         order_send=lambda request: (requests.append(request), next(results))[1],
         last_error=lambda: "",
@@ -220,7 +221,7 @@ def test_close_bot_positions_reports_broker_results(monkeypatch) -> None:
 
 
 def test_partial_close_pauses_new_entries_for_reconciliation(monkeypatch) -> None:
-    position = SimpleNamespace(ticket=11, symbol="EURUSD", volume=0.1, type=0)
+    position = SimpleNamespace(ticket=11, symbol="EURUSD", volume=0.1, type=0, magic=execution.RISK.magic_number)
     controls = []
     monkeypatch.setattr(execution, "ensure_connected", lambda: None)
     monkeypatch.setattr(execution, "get_open_positions", lambda **_: [position])
@@ -235,6 +236,7 @@ def test_partial_close_pauses_new_entries_for_reconciliation(monkeypatch) -> Non
         ORDER_FILLING_IOC=0,
         TRADE_RETCODE_DONE=100,
         TRADE_RETCODE_DONE_PARTIAL=101,
+        positions_get=lambda: [position],
         symbol_info_tick=lambda _: SimpleNamespace(bid=1.1, ask=1.2),
         order_send=lambda _: SimpleNamespace(retcode=101, comment="partially closed"),
         last_error=lambda: "",

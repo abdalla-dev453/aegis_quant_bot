@@ -6,7 +6,7 @@ import {
   REASON_CODES,
   SIGNAL_ACTIONS,
   SIGNAL_STATES,
-} from "./index.ts";
+} from "./index";
 
 // Test Type and Helper Guards
 if (!isSignalAction("BUY")) {
