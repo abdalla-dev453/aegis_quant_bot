@@ -37,6 +37,12 @@ input bool InpUseEconomicCalendar = true;
 input int InpNewsBlackoutMinutes = 30;
 input datetime InpNextNewsTimestamp = 0;
 input string InpNewsCurrency = "";
+input bool InpUseWeekendProtection = true;
+input bool InpUseRolloverProtection = true;
+input int InpWeekendCloseFridayHour = 21;
+input int InpWeekendOpenSundayHour = 22;
+input int InpRolloverStartMinute = 1315; // 21:55 UTC (21 * 60 + 55)
+input int InpRolloverEndMinute = 1335;   // 22:15 UTC (22 * 60 + 15)
 
 string g_symbol;
 datetime g_lastBar = 0;
@@ -182,7 +188,7 @@ void OnTick()
 {
    ResetDailyBaseline();
    ManagePositions();
-   if(!IsNewClosedBar() || !IsTradeable() || IsRiskBlocked() || IsNewsBlackout()) return;
+   if(!IsNewClosedBar() || !IsTradeable() || IsRiskBlocked() || IsNewsBlackout() || IsSessionBlackout()) return;
    EvaluateAndTrade();
 }
 
@@ -309,6 +315,31 @@ bool IsNewsBlackout()
    return false;
 }
 
+bool IsSessionBlackout()
+{
+   datetime now = TimeGMT();
+   MqlDateTime dt;
+   TimeToStruct(now, dt);
+
+   // Weekend protection: Friday evening to Sunday market open
+   if(InpUseWeekendProtection)
+   {
+      // dt.day_of_week: 0=Sunday, 5=Friday, 6=Saturday
+      if(dt.day_of_week == 5 && dt.hour >= InpWeekendCloseFridayHour) return true;
+      if(dt.day_of_week == 6) return true;
+      if(dt.day_of_week == 0 && dt.hour < InpWeekendOpenSundayHour) return true;
+   }
+
+   // Daily rollover protection: typically 21:55 - 22:15 UTC
+   if(InpUseRolloverProtection)
+   {
+      int currentMinute = dt.hour * 60 + dt.min;
+      if(currentMinute >= InpRolloverStartMinute && currentMinute <= InpRolloverEndMinute) return true;
+   }
+
+   return false;
+}
+
 bool IsNewClosedBar()
 {
    datetime bar = (datetime)SeriesInfoInteger(g_symbol, InpTriggerTF, SERIES_LASTBAR_DATE);
@@ -414,7 +445,7 @@ double CalculateVolume(const double stopDistance)
    return NormalizeVolume((equity * InpRiskPerTradePct / 100.0) / ((stopDistance / tickSize) * tickValue));
 }
 
-int FillingMode()
+ENUM_ORDER_TYPE_FILLING FillingMode()
 {
    int flags = (int)SymbolInfoInteger(g_symbol, SYMBOL_FILLING_MODE);
    if((flags & SYMBOL_FILLING_FOK) != 0) return ORDER_FILLING_FOK;

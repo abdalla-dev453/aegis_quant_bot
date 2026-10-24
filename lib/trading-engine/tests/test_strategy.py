@@ -124,3 +124,25 @@ def test_session_blackout_rollover_and_weekend() -> None:
     blocked, reason = is_session_blackout(sat)
     assert blocked
     assert "Saturday" in reason
+
+
+def test_naive_session_timestamp_is_interpreted_as_utc() -> None:
+    from datetime import datetime, timezone
+    from strategy import is_session_blackout
+
+    # A naive timestamp from a UTC candle export must have the same result as
+    # its explicitly UTC equivalent, independent of the machine timezone.
+    naive = datetime(2026, 10, 14, 22, 5)
+    aware = naive.replace(tzinfo=timezone.utc)
+    assert is_session_blackout(naive) == is_session_blackout(aware)
+
+
+def test_generate_signal_blocks_during_weekend_session_blackout() -> None:
+    from datetime import datetime, timezone
+    h1 = _frame(1.11, 1.10, (54.0, 56.0))
+    h4 = _frame(1.12, 1.10, (50.0, 50.0))
+    # Saturday evaluation time
+    sat = datetime(2026, 10, 17, 10, 0, tzinfo=timezone.utc)
+    signal = strategy.generate_signal("EURUSD", h1, h4, evaluation_time=sat)
+    assert signal.direction == TradeDirection.NONE
+    assert "Weekend blackout" in signal.reason
