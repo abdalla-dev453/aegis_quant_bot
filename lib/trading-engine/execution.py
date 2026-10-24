@@ -740,7 +740,10 @@ def reset_max_drawdown_guard() -> None:
 
 def risk_guard_status() -> dict[str, float | bool | int]:
     """Return the live circuit-breaker state for the monitoring API."""
-    equity = get_account_equity()
+    try:
+        equity = get_account_equity()
+    except Exception:
+        equity = 0.0
     with _daily_guard_lock:
         peak = _peak_equity if _peak_equity is not None else equity
         peak_drawdown = (peak - equity) / peak * 100.0 if peak > 0 else 0.0

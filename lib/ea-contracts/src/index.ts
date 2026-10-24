@@ -3,7 +3,7 @@
  * Single source of truth for API schemas, models, and shared contract constants.
  */
 
-export * from "./generated.ts";
+export * from "./generated";
 
 export const SIGNAL_ACTIONS = ["BUY", "SELL"] as const;
 export const SIGNAL_STATES = [

@@ -4,9 +4,9 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "python run.py",
-    "build": "python -m compileall -q run.py ../../lib/trading-engine ../../lib/ea-bridge",
-    "start": "python run.py",
+    "dev": "python3 run.py",
+    "build": "python3 -m compileall -q run.py ../../lib/trading-engine ../../lib/ea-bridge",
+    "start": "python3 run.py",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {

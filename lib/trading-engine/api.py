@@ -33,6 +33,7 @@ from config import (
     TRADING_SYMBOLS,
 )
 from data_provider import (
+    MT5ConnectionError,
     configure_runtime_credentials,
     ensure_connected,
     get_open_positions,
@@ -76,6 +77,14 @@ from self_healing import self_healing_manager
 from strategy import compute_indicators
 
 app = FastAPI(title="Aegis Quant API", version="1.0.0")
+
+@app.exception_handler(MT5ConnectionError)
+def mt5_connection_error_handler(request: Request, exc: MT5ConnectionError) -> JSONResponse:
+    return JSONResponse(
+        status_code=503,
+        content={"detail": f"MT5 terminal unavailable: {exc}"},
+    )
+
 logger = logging.getLogger("trading_bot.api")
 API_TOKEN = os.getenv("API_TOKEN", "")
 if not API_TOKEN.strip():
@@ -421,38 +430,59 @@ def save_credentials(payload: CredentialsPayload) -> dict[str, Any]:
 
 @app.get("/api/account", dependencies=[Depends(protected)])
 def account() -> dict[str, Any]:
-    info = _account()
-    EQUITY.set(float(info.equity))
-    DRAWDOWN.set(max(0.0, (info.equity - (info.balance or info.equity)) / info.equity * 100 if info.equity else 0.0))
-    now = datetime.now(timezone.utc)
-    day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    with mt5_operation_lock():
-        deals = mt5.history_deals_get(day_start, now) or []
-    realized_today = sum(
-        _deal_net(deal) for deal in deals if getattr(deal, "magic", None) == RISK.magic_number
-    )
-    floating_today = sum(row["pnl"] for row in _position_rows())
-    return {
-        "netEquity": float(info.equity),
-        "balance": float(info.balance),
-        "todaysPnl": realized_today + floating_today,
-        "freeMargin": float(info.margin_free),
-        "marginLevel": float(info.margin_level or 0.0),
-        "login": int(info.login),
-        "server": str(info.server),
-        "currency": str(info.currency),
-        "leverage": int(info.leverage),
-        "tradeMode": int(info.trade_mode),
-        "marginMode": int(info.margin_mode),
-        "tradeAllowed": bool(getattr(info, "trade_allowed", False)),
-        "expertAllowed": bool(getattr(info, "trade_expert", False)),
-    }
+    try:
+        info = _account()
+        EQUITY.set(float(info.equity))
+        DRAWDOWN.set(max(0.0, (info.equity - (info.balance or info.equity)) / info.equity * 100 if info.equity else 0.0))
+        now = datetime.now(timezone.utc)
+        day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        with mt5_operation_lock():
+            deals = mt5.history_deals_get(day_start, now) or []
+        realized_today = sum(
+            _deal_net(deal) for deal in deals if getattr(deal, "magic", None) == RISK.magic_number
+        )
+        floating_today = sum(row["pnl"] for row in _position_rows())
+        return {
+            "netEquity": float(info.equity),
+            "balance": float(info.balance),
+            "todaysPnl": realized_today + floating_today,
+            "freeMargin": float(info.margin_free),
+            "marginLevel": float(info.margin_level or 0.0),
+            "login": int(info.login),
+            "server": str(info.server),
+            "currency": str(info.currency),
+            "leverage": int(info.leverage),
+            "tradeMode": int(info.trade_mode),
+            "marginMode": int(info.margin_mode),
+            "tradeAllowed": bool(getattr(info, "trade_allowed", False)),
+            "expertAllowed": bool(getattr(info, "trade_expert", False)),
+        }
+    except MT5ConnectionError:
+        return {
+            "netEquity": 0.0,
+            "balance": 0.0,
+            "todaysPnl": 0.0,
+            "freeMargin": 0.0,
+            "marginLevel": 0.0,
+            "login": 0,
+            "server": "DISCONNECTED",
+            "currency": "USD",
+            "leverage": 0,
+            "tradeMode": 0,
+            "marginMode": 0,
+            "tradeAllowed": False,
+            "expertAllowed": False,
+        }
 
 
 @app.get("/api/positions", dependencies=[Depends(protected)])
 def positions() -> list[dict[str, Any]]:
-    POSITIONS_OPEN.set(len(_position_rows()))
-    return _position_rows()
+    try:
+        rows = _position_rows()
+    except MT5ConnectionError:
+        rows = []
+    POSITIONS_OPEN.set(len(rows))
+    return rows
 
 
 @app.post("/api/positions/close-all", dependencies=[Depends(protected_credentials)])
@@ -493,16 +523,22 @@ def flatten_account(payload: FlattenAccountPayload) -> dict[str, Any]:
 
 @app.get("/api/risk", dependencies=[Depends(protected)])
 def risk() -> dict[str, Any]:
-    info = _account()
-    margin = float(info.margin or 0.0)
-    equity = float(info.equity or 0.0)
+    try:
+        info = _account()
+        margin = float(info.margin or 0.0)
+        equity = float(info.equity or 0.0)
+        open_pos_count = len(_position_rows())
+    except MT5ConnectionError:
+        margin = 0.0
+        equity = 0.0
+        open_pos_count = 0
     guard = risk_guard_status()
     return {
         "drawdownPct": guard["peakDrawdownPct"],
         "maxDrawdownCeilingPct": RISK.max_drawdown_from_peak_pct,
         "dailyLossCeilingPct": RISK.max_daily_loss_pct,
         "marginUtilizedPct": margin / equity * 100.0 if equity else 0.0,
-        "openPositions": len(_position_rows()),
+        "openPositions": open_pos_count,
         "maxPositionsPerSymbol": RISK.max_positions_per_symbol,
         "maxSymbolRiskPct": RISK.max_symbol_risk_pct,
         "tradesToday": guard["tradesToday"],
@@ -667,7 +703,10 @@ def calendar() -> dict[str, Any]:
 
 @app.get("/api/performance", dependencies=[Depends(protected)])
 def performance() -> dict[str, Any]:
-    results = [float(row["net_pnl"]) for row in _closed_position_results()]
+    try:
+        results = [float(row["net_pnl"]) for row in _closed_position_results()]
+    except MT5ConnectionError:
+        results = []
     wins = [value for value in results if value > 0]
     losses = [value for value in results if value < 0]
     gross_profit = sum(wins)
@@ -682,10 +721,13 @@ def performance() -> dict[str, Any]:
 
 
 @app.get("/api/equity-curve", dependencies=[Depends(protected)])
-def equity_curve() -> dict[str, Any]:
-    info = _account()
-    deals = _closed_position_results(days=30)
-    current_equity = float(info.equity)
+def equity_curve() -> list[dict[str, Any]]:
+    try:
+        info = _account()
+        deals = _closed_position_results(days=30)
+        current_equity = float(info.equity)
+    except MT5ConnectionError:
+        return [{"date": datetime.now(timezone.utc).date().isoformat(), "equity": 0.0}]
     daily: dict[str, float] = {}
     for deal in deals:
         date = datetime.fromtimestamp(deal["closed_at"], timezone.utc).date().isoformat()
@@ -705,20 +747,23 @@ def equity_curve() -> dict[str, Any]:
 @app.get("/api/price-series", dependencies=[Depends(protected)])
 def price_series() -> dict[str, Any]:
     symbol = TRADING_SYMBOLS[0].name
-    frame = compute_indicators(get_rates(symbol, "H1", 120)).tail(100)
-    points = [
-        {
-            "time": timestamp.isoformat(),
-            "price": float(row.close),
-            "ema50": float(row[f"ema_{INDICATORS.ema_fast}"]),
-            "ema200": float(row[f"ema_{INDICATORS.ema_slow}"]),
+    try:
+        frame = compute_indicators(get_rates(symbol, "H1", 120)).tail(100)
+        points = [
+            {
+                "time": timestamp.isoformat(),
+                "price": float(row.close),
+                "ema50": float(row[f"ema_{INDICATORS.ema_fast}"]),
+                "ema200": float(row[f"ema_{INDICATORS.ema_slow}"]),
+            }
+            for timestamp, row in frame.iterrows()
+        ]
+        return {
+            "symbol": symbol,
+            "points": points,
         }
-        for timestamp, row in frame.iterrows()
-    ]
-    return {
-        "symbol": symbol,
-        "points": points,
-    }
+    except MT5ConnectionError:
+        return {"symbol": symbol, "points": []}
 
 
 # --- Prometheus Metrics (imported from metrics.py) ---

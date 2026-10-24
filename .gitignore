@@ -77,3 +77,8 @@ position_state.json
 execution_intents.json
 emergency.kill
 server/mt5setup.exe
+*.exe
+*.sh
+wget-log*
+*.jsonl
+*.lock
