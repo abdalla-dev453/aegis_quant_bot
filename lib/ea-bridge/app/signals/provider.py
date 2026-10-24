@@ -43,7 +43,10 @@ class RuleBasedProvider:
     """Confluence-driven signal provider with macro news and sentiment integration."""
 
     model_version: str = "v2.0-trend-news-confluence"
-    fail_closed: bool = False
+    # Until timestamped OHLCV or the trading-engine signal route is connected,
+    # dispatch must stay disabled. The price-only fallback below is not a
+    # qualified strategy and must never manufacture a live order by default.
+    fail_closed: bool = True
 
     async def generate_signal(
         self,

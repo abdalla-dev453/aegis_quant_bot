@@ -8,7 +8,7 @@ from app.signals.provider import RuleBasedProvider, SignalGenerationUnavailable
 
 @pytest.mark.asyncio
 async def test_unqualified_provider_never_manufactures_an_order_when_fail_closed():
-    provider = RuleBasedProvider(fail_closed=True)
+    provider = RuleBasedProvider()
 
     with pytest.raises(SignalGenerationUnavailable, match="no qualified market-data strategy"):
         await provider.generate_signal(
@@ -22,7 +22,7 @@ async def test_unqualified_provider_never_manufactures_an_order_when_fail_closed
 
 @pytest.mark.asyncio
 async def test_rule_based_provider_generates_valid_confluence_signal():
-    provider = RuleBasedProvider()
+    provider = RuleBasedProvider(fail_closed=False)
 
     sig = await provider.generate_signal(
         device_id=uuid4(),

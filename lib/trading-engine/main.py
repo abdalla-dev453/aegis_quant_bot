@@ -442,6 +442,7 @@ async def evaluate_symbol(symbol: str, tracker: LastCandleTracker) -> None:
                 df_h1,
                 df_h4,
                 sentiment=sentiment_from_news_result(news_result.items, news_result.warning),
+                evaluation_time=latest_candle_time.to_pydatetime(),
             )
             if news_result.warning:
                 signal.direction = TradeDirection.NONE

@@ -284,7 +284,15 @@ def is_news_blackout(sentiment: SentimentReading) -> bool:
 
 def is_session_blackout(dt: datetime | None = None) -> tuple[bool, str]:
     """Check if the given UTC timestamp falls in rollover or weekend gap blackout."""
-    now_utc = dt.astimezone(UTC) if dt else datetime.now(UTC)
+    if dt is None:
+        now_utc = datetime.now(UTC)
+    elif dt.tzinfo is None:
+        # Historical CSV/MT5 indexes are commonly naive but represent UTC.
+        # Interpreting them in the host timezone makes replay results vary by
+        # machine and can incorrectly block an otherwise open session.
+        now_utc = dt.replace(tzinfo=UTC)
+    else:
+        now_utc = dt.astimezone(UTC)
     weekday = now_utc.weekday()  # Monday=0, Sunday=6
 
     # Weekend protection: Friday evening to Sunday market open
@@ -322,6 +330,7 @@ def generate_signal(
     df_h1_ind: pd.DataFrame,
     df_h4_ind: pd.DataFrame,
     sentiment: SentimentReading | None = None,
+    evaluation_time: datetime | None = None,
 ) -> TradeSignal:
     """
     A signal is valid ONLY when:
@@ -343,15 +352,22 @@ def generate_signal(
             TradeDirection.NONE, "ATR unavailable/degenerate", Trend.NEUTRAL, 0.0, 0.0
         )
 
-    in_session_blackout, session_reason = is_session_blackout()
-    if in_session_blackout:
-        return TradeSignal(
-            TradeDirection.NONE,
-            session_reason,
-            Trend.NEUTRAL,
-            0.0,
-            atr,
+    if evaluation_time is None and isinstance(df_h1_ind.index, pd.DatetimeIndex) and len(df_h1_ind) > 0:
+        last_idx = df_h1_ind.index[-1]
+        evaluation_time = (
+            last_idx.to_pydatetime() if hasattr(last_idx, "to_pydatetime") else last_idx
         )
+
+    if evaluation_time is not None:
+        in_session_blackout, session_reason = is_session_blackout(evaluation_time)
+        if in_session_blackout:
+            return TradeSignal(
+                TradeDirection.NONE,
+                session_reason,
+                Trend.NEUTRAL,
+                0.0,
+                atr,
+            )
 
     trend = get_multi_timeframe_trend(df_h1_ind, df_h4_ind)
     sentiment = sentiment if sentiment is not None else analyze_market_sentiment(symbol)
