@@ -374,6 +374,13 @@ def healthz() -> dict[str, Any]:
     }
 
 
+@app.get("/api/broker-preflight")
+def broker_preflight(symbol: str = "EURUSD") -> dict[str, Any]:
+    """Exhaustive broker and account qualification preflight check for live readiness."""
+    from execution import validate_broker_preflight
+    return validate_broker_preflight(symbol=symbol)
+
+
 @app.get("/api/settings", dependencies=[Depends(protected)])
 def settings() -> dict[str, Any]:
     state = read()

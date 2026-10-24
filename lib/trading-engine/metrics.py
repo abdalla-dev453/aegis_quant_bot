@@ -12,3 +12,25 @@ ORDERS_PLACED = Counter("aegis_orders_placed_total", "Total orders placed", ["sy
 POSITIONS_OPEN = Gauge("aegis_positions_open", "Current open positions")
 EQUITY = Gauge("aegis_account_equity", "Account equity")
 DRAWDOWN = Gauge("aegis_drawdown_percent", "Current drawdown percent")
+ORDER_EXECUTION_LATENCY = Histogram(
+    "aegis_order_execution_latency_seconds",
+    "Round-trip order execution latency from send to broker acknowledgment",
+    ["symbol", "action"],
+    buckets=[0.025, 0.05, 0.1, 0.15, 0.25, 0.5, 1.0, 2.5, 5.0],
+)
+MARKET_DATA_LATENCY = Histogram(
+    "aegis_market_data_latency_seconds",
+    "Latency of fetching market data from MT5",
+    ["symbol", "timeframe"],
+    buckets=[0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0],
+)
+MT5_RECONNECT_ATTEMPTS = Counter(
+    "aegis_mt5_reconnect_attempts_total",
+    "Total reconnection attempts to MT5 terminal",
+    ["status"],
+)
+PILOT_FILLED_ORDERS = Counter(
+    "aegis_pilot_filled_orders_total",
+    "Total live pilot filled orders under supervision",
+    ["symbol"],
+)
