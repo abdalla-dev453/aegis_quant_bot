@@ -136,6 +136,46 @@ class TestDataQualityChecker:
         valid, _msg = self.checker.validate_price_data(df)
         assert not valid
 
+    def test_rejects_non_monotonic_timestamps(self):
+        import pandas as pd
+        times = list(pd.date_range("2024-01-01", periods=60, freq="h", tz="UTC"))
+        times[-1], times[-2] = times[-2], times[-1]  # swap last two to make non-monotonic
+        df = pd.DataFrame({"close": [float(i) for i in range(60)]}, index=pd.DatetimeIndex(times))
+        valid, msg = self.checker.validate_dataframe(df, "TEST")
+        assert not valid
+        assert "monotonic" in msg.lower()
+
+    def test_price_data_rejects_zero_or_negative_prices(self):
+        import pandas as pd
+        df = pd.DataFrame({
+            "open": [1.0, 0.0],
+            "high": [1.1, 0.5],
+            "low": [0.9, -0.1],
+            "close": [1.0, 0.4],
+        })
+        valid, msg = self.checker.validate_price_data(df)
+        assert not valid
+        assert "zero or negative" in msg.lower()
+
+    def test_detects_stale_candle(self):
+        from datetime import datetime, timezone, timedelta
+        import pandas as pd
+        now = datetime(2026, 10, 14, 15, 0, tzinfo=timezone.utc)  # Wednesday afternoon
+        stale_time = now - timedelta(hours=4)
+        df = pd.DataFrame({"close": [1.0]}, index=pd.DatetimeIndex([stale_time]))
+        valid, msg = self.checker.validate_candle_freshness(df, current_time=now, max_staleness_seconds=7200)
+        assert not valid
+        assert "stale" in msg.lower()
+
+    def test_fresh_candle_passes(self):
+        from datetime import datetime, timezone, timedelta
+        import pandas as pd
+        now = datetime(2026, 10, 14, 15, 0, tzinfo=timezone.utc)
+        fresh_time = now - timedelta(minutes=15)
+        df = pd.DataFrame({"close": [1.0]}, index=pd.DatetimeIndex([fresh_time]))
+        valid, _msg = self.checker.validate_candle_freshness(df, current_time=now, max_staleness_seconds=7200)
+        assert valid
+
 
 class TestLastCandleTracker:
     def test_first_candle_is_new(self):

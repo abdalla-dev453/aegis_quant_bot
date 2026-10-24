@@ -204,3 +204,66 @@ class TestTradeGuards:
         monkeypatch.setattr(execution, "check_max_trades_guard", lambda: False)
         result = execution.place_order("EURUSD", TradeDirection.BUY, 0.001, "test")
         assert result is None
+
+
+class TestBrokerPreflight:
+    def test_preflight_reports_unavailable_when_no_mt5(self, monkeypatch):
+        monkeypatch.setattr(execution, "mt5", None)
+        result = execution.validate_broker_preflight("EURUSD")
+        assert result["status"] == "unavailable"
+        assert result["ready_for_execution"] is False
+        assert len(result["issues"]) > 0
+
+    def test_preflight_validates_healthy_broker_mock(self, monkeypatch):
+        class MockCredentials:
+            expected_login = 12345678
+            expected_server = "MockBroker-Server"
+            expected_currency = "USD"
+            expected_leverage = 100
+
+        class MockTerminal:
+            trade_allowed = True
+
+        class MockAccount:
+            login = 12345678
+            server = "MockBroker-Server"
+            currency = "USD"
+            leverage = 100
+            balance = 10000.0
+            equity = 10000.0
+            trade_allowed = True
+            trade_expert = True
+
+        class MockSymbolInfo:
+            bid = 1.08500
+            ask = 1.08515
+            point = 0.00001
+            digits = 5
+            trade_stops_level = 10
+            trade_tick_size = 0.00001
+            trade_tick_value_loss = 1.0
+            trade_mode = 4  # FULL
+            filling_mode = 2  # IOC
+
+        class MockMT5:
+            def account_info(self):
+                return MockAccount()
+
+            def terminal_info(self):
+                return MockTerminal()
+
+            def symbol_info(self, _s):
+                return MockSymbolInfo()
+
+        monkeypatch.setattr(execution, "CREDENTIALS", MockCredentials())
+        monkeypatch.setattr(execution, "mt5", MockMT5())
+        monkeypatch.setattr(execution, "ensure_connected", lambda: None)
+        monkeypatch.setattr(execution, "_resolve_filling_mode", lambda _info: "ORDER_FILLING_IOC")
+
+        result = execution.validate_broker_preflight("EURUSD")
+        assert result["status"] == "ready"
+        assert result["ready_for_execution"] is True
+        assert len(result["issues"]) == 0
+        assert result["checks"]["account_pins"]["passed"] is True
+        assert result["checks"]["trade_permissions"]["passed"] is True
+        assert result["checks"]["symbol_specifications"]["passed"] is True

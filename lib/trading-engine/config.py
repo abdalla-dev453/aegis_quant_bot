@@ -246,6 +246,10 @@ class RiskConfig:
     deviation_points: int = _env_int("DEVIATION_POINTS", 20)  # max slippage tolerance
     commission_per_lot_per_side: float = _env_float("COMMISSION_PER_LOT_PER_SIDE", 0.0)
     max_consecutive_losses: int = _env_int("MAX_CONSECUTIVE_LOSSES", 5)  # halt entries after N consecutive losses
+    pilot_mode_enabled: bool = os.getenv("PILOT_MODE_ENABLED", "false").lower() == "true"
+    pilot_max_volume: float = _env_float("PILOT_MAX_VOLUME", 0.01)
+    pilot_max_symbols: int = _env_int("PILOT_MAX_SYMBOLS", 1)
+    pilot_max_supervised_fills: int = _env_int("PILOT_MAX_SUPERVISED_FILLS", 50)
 
     def validate(self) -> None:
         float_settings = {

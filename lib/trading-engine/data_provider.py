@@ -21,6 +21,7 @@ from typing import Any, cast
 
 import pandas as pd
 from audit_log import append_audit_event
+from metrics import MARKET_DATA_LATENCY, MT5_RECONNECT_ATTEMPTS
 
 try:
     import MetaTrader5 as mt5
@@ -262,6 +263,7 @@ def ensure_connected() -> None:
         require_mt5_runtime()
         info = mt5.terminal_info()
         if info is None:
+            MT5_RECONNECT_ATTEMPTS.labels(status="reconnect_required").inc()
             logger.warning(
                 "MT5 terminal_info() returned None — connection appears lost. Reconnecting..."
             )
@@ -447,7 +449,9 @@ def get_rates(symbol: str, timeframe_key: str, n_bars: int) -> pd.DataFrame:
     if tf is None:
         raise ValueError(f"Unsupported timeframe key: {timeframe_key}")
 
+    t_fetch_start = time.perf_counter()
     rates = mt5.copy_rates_from_pos(symbol, tf, 1, n_bars)
+    MARKET_DATA_LATENCY.labels(symbol=symbol, timeframe=timeframe_key).observe(time.perf_counter() - t_fetch_start)
     if rates is None or len(rates) == 0:
         err = mt5.last_error()
         raise MT5ConnectionError(

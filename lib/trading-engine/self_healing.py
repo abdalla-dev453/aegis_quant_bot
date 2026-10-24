@@ -534,6 +534,36 @@ class DataQualityChecker:
         
         return True, ""
 
+    def validate_candle_freshness(
+        self,
+        df: pd.DataFrame,
+        current_time: datetime | None = None,
+        max_staleness_seconds: float = 7200,
+    ) -> tuple[bool, str]:
+        """Validate that the latest bar is not excessively stale relative to market time."""
+        if not self.enabled or df.empty:
+            return True, ""
+        
+        if not isinstance(df.index, pd.DatetimeIndex):
+            return True, ""
+        
+        latest = df.index[-1]
+        now = current_time or datetime.now(timezone.utc)
+        if latest.tzinfo is None:
+            latest = latest.replace(tzinfo=timezone.utc)
+        
+        # If current time is on a weekend, adjust reference to Friday close
+        weekday = now.weekday()
+        if weekday == 5:  # Saturday
+            return True, ""
+        if weekday == 6 and now.hour < 22:  # Sunday before open
+            return True, ""
+            
+        age_seconds = (now - latest).total_seconds()
+        if age_seconds > max_staleness_seconds:
+            return False, f"Latest candle is stale: age {age_seconds / 60:.1f} minutes exceeds threshold {max_staleness_seconds / 60:.1f}m"
+        return True, ""
+
 
 # Global instance
 self_healing_manager = SelfHealingManager()

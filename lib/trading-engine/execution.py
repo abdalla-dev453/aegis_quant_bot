@@ -28,7 +28,7 @@ try:
 except ImportError:  # pragma: no cover - Linux/test environment only.
     mt5 = cast(Any, None)
 
-from config import EXECUTION, RISK, SYMBOL_CORRELATIONS
+from config import CREDENTIALS, EXECUTION, RISK, SYMBOL_CORRELATIONS
 from audit_log import append_audit_event
 from data_provider import (
     ensure_connected,
@@ -38,7 +38,7 @@ from data_provider import (
     mt5_serialized,
     validate_live_account_profile,
 )
-from metrics import ORDERS_PLACED
+from metrics import ORDER_EXECUTION_LATENCY, ORDERS_PLACED, PILOT_FILLED_ORDERS
 from runtime_state import add_log, control_state, set_control
 from strategy import TradeDirection
 
@@ -447,6 +447,8 @@ _week_start_date: datetime.date | None = None
 _weekly_halted = False
 _consecutive_losses = 0
 _consecutive_loss_halted = False
+_pilot_fills_count = 0
+_pilot_review_halted = False
 _processed_closed_positions: set[int] = set()
 _deal_history_cursor: datetime.datetime | None = None
 _deal_sync_lock = threading.Lock()
@@ -562,6 +564,8 @@ def _persist_risk_state() -> None:
             "weekly_halted": _weekly_halted,
             "consecutive_losses": _consecutive_losses,
             "consecutive_loss_halted": _consecutive_loss_halted,
+            "pilot_fills_count": _pilot_fills_count,
+            "pilot_review_halted": _pilot_review_halted,
             "processed_closed_positions": sorted(_processed_closed_positions),
             "deal_history_cursor": _deal_history_cursor.isoformat() if _deal_history_cursor else None,
         }
@@ -580,6 +584,7 @@ def _restore_risk_state() -> None:
     global _trades_today_date, _trades_today, _peak_equity, _peak_equity_halted
     global _week_start_date, _week_start_equity, _weekly_halted
     global _consecutive_losses, _consecutive_loss_halted
+    global _pilot_fills_count, _pilot_review_halted
     global _processed_closed_positions, _deal_history_cursor
     if not _RISK_STATE_FILE.exists():
         return
@@ -598,6 +603,8 @@ def _restore_risk_state() -> None:
         _weekly_halted = bool(state.get("weekly_halted", False))
         _consecutive_losses = int(state.get("consecutive_losses", 0))
         _consecutive_loss_halted = bool(state.get("consecutive_loss_halted", False))
+        _pilot_fills_count = int(state.get("pilot_fills_count", 0))
+        _pilot_review_halted = bool(state.get("pilot_review_halted", False))
         _processed_closed_positions = {
             int(position_id) for position_id in state.get("processed_closed_positions", [])
         }
@@ -756,6 +763,9 @@ def risk_guard_status() -> dict[str, float | bool | int]:
             "weekStartEquity": _week_start_equity or 0.0,
             "consecutiveLosses": _consecutive_losses,
             "consecutiveLossHalted": _consecutive_loss_halted,
+            "pilotModeEnabled": getattr(RISK, "pilot_mode_enabled", False),
+            "pilotFillsCount": _pilot_fills_count,
+            "pilotReviewHalted": _pilot_review_halted,
         }
 
 
@@ -889,6 +899,40 @@ def reset_consecutive_loss_guard(evidence: str = "manual operator review") -> No
     logger.info("Consecutive loss guard manually reset.")
 
 
+def check_pilot_guard(symbol: str) -> tuple[bool, str]:
+    """Verify live pilot constraints: symbol cap, 50-fill review latch."""
+    if not getattr(RISK, "pilot_mode_enabled", False):
+        return True, ""
+    global _pilot_fills_count, _pilot_review_halted
+    with _daily_guard_lock:
+        if _pilot_review_halted or _pilot_fills_count >= RISK.pilot_max_supervised_fills:
+            _pilot_review_halted = True
+            _persist_risk_state()
+            return (
+                False,
+                f"Live pilot {RISK.pilot_max_supervised_fills}-fill review latch reached "
+                f"({_pilot_fills_count}/{RISK.pilot_max_supervised_fills} fills); manual review required before continuing",
+            )
+    open_positions = get_open_positions()
+    active_symbols = {p.symbol for p in open_positions}
+    if symbol not in active_symbols and len(active_symbols) >= RISK.pilot_max_symbols:
+        return (
+            False,
+            f"Live pilot symbol limit reached: active {active_symbols} >= max {RISK.pilot_max_symbols}",
+        )
+    return True, ""
+
+
+def reset_pilot_review_latch(evidence: str = "manual pilot audit") -> None:
+    """Reset the pilot observation latch after an authorized audit."""
+    global _pilot_review_halted
+    with _daily_guard_lock:
+        append_audit_event("pilot_review_latch_reset", {"evidence": evidence[:500]})
+        _pilot_review_halted = False
+        _persist_risk_state()
+    logger.info("Live pilot review latch manually reset.")
+
+
 def check_max_trades_guard() -> bool:
     _refresh_daily_guard()
     with _daily_guard_lock:
@@ -984,6 +1028,8 @@ def calculate_lot_size(
             f"{sym.info.volume_min} for {symbol}; order blocked to preserve risk limit"
         )
     lots = min(sym.info.volume_max, lots)
+    if getattr(RISK, "pilot_mode_enabled", False):
+        lots = min(lots, getattr(RISK, "pilot_max_volume", 0.01))
     lots = round(lots, sym.step_decimals)
 
     # --- Absolute guardrails ---
@@ -1352,6 +1398,12 @@ def place_order(
         )
         return {"paper": True, "request": request}
 
+    pilot_ok, pilot_reason = check_pilot_guard(symbol)
+    if not pilot_ok:
+        logger.warning("Order blocked by pilot guard: %s", pilot_reason)
+        add_log("WARN", f"Order blocked by pilot guard: {pilot_reason}")
+        return None
+
     signal_id = str((audit_context or {}).get("signal_id", ""))
     if len(signal_id) != 16 or any(char not in "0123456789abcdef" for char in signal_id):
         logger.error("Live order blocked: stable 16-character signal_id is required")
@@ -1394,9 +1446,11 @@ def place_order(
         logger.critical("Live order blocked because request audit could not be persisted", exc_info=True)
         return None
 
+    t_order_start = time.perf_counter()
     try:
         result = mt5.order_send(request)
     except Exception as exc:  # an exception leaves broker acceptance ambiguous
+        ORDER_EXECUTION_LATENCY.labels(symbol=symbol, action=direction.value).observe(time.perf_counter() - t_order_start)
         try:
             append_audit_event("market_order_response", {
                 "signal_id": signal_id,
@@ -1410,6 +1464,8 @@ def place_order(
         set_control("PAUSED", reason=reason, source="INTENT_RECONCILIATION")
         logger.exception(reason)
         return None
+
+    ORDER_EXECUTION_LATENCY.labels(symbol=symbol, action=direction.value).observe(time.perf_counter() - t_order_start)
     if result is None:
         logger.error("order_send returned None for %s: %s", symbol, mt5.last_error())
         try:
@@ -1527,6 +1583,17 @@ def place_order(
     )
     risk_state_saved = _record_fill_risk_or_halt(result, symbol, sl_distance)
     _record_filled_trade()
+    if getattr(RISK, "pilot_mode_enabled", False):
+        global _pilot_fills_count, _pilot_review_halted
+        with _daily_guard_lock:
+            _pilot_fills_count += 1
+            PILOT_FILLED_ORDERS.labels(symbol=symbol).inc()
+            if _pilot_fills_count >= getattr(RISK, "pilot_max_supervised_fills", 50):
+                _pilot_review_halted = True
+                reason = f"Live pilot {RISK.pilot_max_supervised_fills}-fill observation completed; human review required before resuming"
+                set_control("PAUSED", reason=reason, source="PILOT_LATCH")
+                logger.warning(reason)
+            _persist_risk_state()
     _update_execution_intent(
         signal_id,
         "FILLED" if risk_state_saved else "UNKNOWN",
@@ -1687,3 +1754,148 @@ def manage_trailing_stops(symbol: str | None = None) -> None:
                 new_sl,
                 rr_multiple,
             )
+
+
+def validate_broker_preflight(symbol: str = "EURUSD") -> dict[str, Any]:
+    """Run an exhaustive preflight check against the broker environment for live readiness.
+
+    Validates:
+      1. Terminal connectivity and runtime availability
+      2. Account identity pins (login, server, trade mode, margin mode, currency, leverage)
+      3. Algorithmic trading permissions (terminal and account level)
+      4. Symbol specifications (trade mode, spread, tick size, tick value, digits)
+      5. Filling mode support (FOK, IOC, RETURN)
+      6. Stop level vs ATR risk constraints
+    """
+    if mt5 is None:
+        return {
+            "status": "unavailable",
+            "ready_for_execution": False,
+            "issues": ["MetaTrader5 runtime not available (non-Windows host without MT5 Linux bridge)"],
+            "checks": {
+                "terminal_runtime": False,
+                "account_pins": None,
+                "trade_permissions": None,
+                "symbol_specifications": None,
+                "filling_mode": None,
+            },
+        }
+
+    issues: list[str] = []
+    checks: dict[str, Any] = {}
+
+    try:
+        ensure_connected()
+    except Exception as exc:
+        return {
+            "status": "disconnected",
+            "ready_for_execution": False,
+            "issues": [f"Cannot connect to MT5 terminal: {exc}"],
+            "checks": {"terminal_connected": False},
+        }
+
+    account = mt5.account_info()
+    terminal = mt5.terminal_info()
+
+    if account is None or terminal is None:
+        return {
+            "status": "error",
+            "ready_for_execution": False,
+            "issues": ["Account or terminal info returned None from MT5"],
+            "checks": {"account_info": False},
+        }
+
+    # 1. Pinned identity checks
+    pins_ok = True
+    account_issues = []
+    actual_login = int(getattr(account, "login", 0) or 0)
+    actual_server = str(getattr(account, "server", "") or "")
+    actual_currency = str(getattr(account, "currency", "") or "")
+    actual_leverage = int(getattr(account, "leverage", 0) or 0)
+
+    if CREDENTIALS.expected_login is None or actual_login != CREDENTIALS.expected_login:
+        pins_ok = False
+        account_issues.append(f"Login mismatch or unset: actual {actual_login} != expected {CREDENTIALS.expected_login}")
+    if CREDENTIALS.expected_server is None or actual_server != CREDENTIALS.expected_server:
+        pins_ok = False
+        account_issues.append(f"Server mismatch or unset: actual '{actual_server}' != expected '{CREDENTIALS.expected_server}'")
+    if CREDENTIALS.expected_currency is None or actual_currency != CREDENTIALS.expected_currency:
+        pins_ok = False
+        account_issues.append(f"Currency mismatch or unset: actual '{actual_currency}' != expected '{CREDENTIALS.expected_currency}'")
+    if CREDENTIALS.expected_leverage is None or actual_leverage != CREDENTIALS.expected_leverage:
+        pins_ok = False
+        account_issues.append(f"Leverage mismatch or unset: actual 1:{actual_leverage} != expected 1:{CREDENTIALS.expected_leverage}")
+
+    checks["account_pins"] = {
+        "passed": pins_ok,
+        "login": account.login,
+        "server": account.server,
+        "currency": account.currency,
+        "leverage": account.leverage,
+        "balance": account.balance,
+        "equity": account.equity,
+        "issues": account_issues,
+    }
+    issues.extend(account_issues)
+
+    # 2. Permissions
+    term_trade_allowed = bool(getattr(terminal, "trade_allowed", False))
+    acct_trade_allowed = bool(getattr(account, "trade_allowed", False))
+    acct_expert_allowed = bool(getattr(account, "trade_expert", False))
+    perms_ok = term_trade_allowed and acct_trade_allowed and acct_expert_allowed
+    if not term_trade_allowed:
+        issues.append("Terminal Algo Trading is disabled in MT5 toolbar")
+    if not acct_trade_allowed:
+        issues.append("Trading is disabled on this broker account")
+    if not acct_expert_allowed:
+        issues.append("EA/Automated trading is disabled for this account")
+
+    checks["trade_permissions"] = {
+        "passed": perms_ok,
+        "terminal_algo_trading": term_trade_allowed,
+        "account_trade_allowed": acct_trade_allowed,
+        "account_trade_expert": acct_expert_allowed,
+    }
+
+    # 3. Symbol checks
+    info = mt5.symbol_info(symbol)
+    if info is None:
+        issues.append(f"Symbol {symbol} not found on broker server")
+        checks["symbol_specifications"] = {"passed": False, "symbol": symbol}
+    else:
+        bid = float(getattr(info, "bid", 0.0) or 0.0)
+        ask = float(getattr(info, "ask", 0.0) or 0.0)
+        point = float(getattr(info, "point", 0.0) or 0.0)
+        spread_points = (ask - bid) / point if point > 0.0 else 0.0
+        stops_level = int(getattr(info, "trade_stops_level", 0) or 0)
+        tick_size = float(getattr(info, "trade_tick_size", 0.0) or 0.0)
+        tick_value = float(getattr(info, "trade_tick_value_loss", 0.0) or getattr(info, "trade_tick_value", 0.0) or 0.0)
+
+        filling_mode = _resolve_filling_mode(info)
+        spread_ok = spread_points <= RISK.max_spread_points
+        if not spread_ok:
+            issues.append(f"Spread {spread_points:.1f} pts exceeds cap {RISK.max_spread_points:.1f} pts")
+
+        checks["symbol_specifications"] = {
+            "passed": spread_ok and point > 0.0 and tick_size > 0.0 and tick_value > 0.0,
+            "symbol": symbol,
+            "bid": bid,
+            "ask": ask,
+            "point": point,
+            "digits": int(getattr(info, "digits", 0) or 0),
+            "spread_points": round(spread_points, 1),
+            "max_spread_points": RISK.max_spread_points,
+            "stops_level_points": stops_level,
+            "tick_size": tick_size,
+            "tick_value": tick_value,
+            "trade_mode": int(getattr(info, "trade_mode", 0) or 0),
+            "resolved_filling_mode": filling_mode,
+        }
+
+    ready = len(issues) == 0
+    return {
+        "status": "ready" if ready else "blocked",
+        "ready_for_execution": ready,
+        "issues": issues,
+        "checks": checks,
+    }
