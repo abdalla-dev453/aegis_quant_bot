@@ -17,7 +17,8 @@
  *   GET /api/logs         -> LogEntry[]
  */
 
-const API_BASE = import.meta.env?.VITE_API_BASE ?? "";
+const rawFeedBase = (import.meta.env?.VITE_API_BASE ?? "").trim().replace(/\/+$/, "");
+const API_BASE = rawFeedBase;
 const getApiToken = () => window.sessionStorage.getItem("onyx-api-token") || "";
 
 // Symbols come from the server (TRADING_SYMBOLS in config.py) inside the
@@ -50,6 +51,12 @@ async function apiRequest(
           }),
       signal: controller.signal,
     });
+    const contentType = res.headers.get("content-type") || "";
+    if (!contentType.includes("application/json")) {
+      const error = new Error(`API ${path} returned non-JSON response (${contentType || "empty"})`);
+      error.status = res.status;
+      throw error;
+    }
     const payload = await res.json().catch(() => ({}));
     if (!res.ok) {
       const detail = payload.detail;

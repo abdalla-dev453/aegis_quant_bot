@@ -3,7 +3,8 @@
  * Interacts with FastAPI /app/v1/* and /ea/v1/* surfaces
  */
 
-const API_BASE = import.meta.env.VITE_API_URL || "/app/v1";
+const rawApiUrl = (import.meta.env.VITE_API_URL || "/app/v1").trim().replace(/\/+$/, "");
+const API_BASE = rawApiUrl.endsWith("/app/v1") ? rawApiUrl : `${rawApiUrl}/app/v1`;
 
 async function request(path, options = {}) {
   const url = `${API_BASE}${path}`;
