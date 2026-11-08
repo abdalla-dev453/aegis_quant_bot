@@ -601,6 +601,20 @@ def compute_advanced_indicators(df: pd.DataFrame) -> pd.DataFrame:
                 df['macd'] = macd_result[f'MACD_{ADVANCED_ANALYSIS.macd_fast}_{ADVANCED_ANALYSIS.macd_slow}_{ADVANCED_ANALYSIS.macd_signal}']
                 df['macd_signal'] = macd_result[f'MACDs_{ADVANCED_ANALYSIS.macd_fast}_{ADVANCED_ANALYSIS.macd_slow}_{ADVANCED_ANALYSIS.macd_signal}']
                 df['macd_histogram'] = macd_result[f'MACDh_{ADVANCED_ANALYSIS.macd_fast}_{ADVANCED_ANALYSIS.macd_slow}_{ADVANCED_ANALYSIS.macd_signal}']
+
+        # Bollinger features are normalized by price so they can be compared
+        # across FX pairs and metals without introducing scale-dependent units.
+        bands = ta.bbands(df['close'], length=20, std=2.0)
+        if bands is not None and not bands.empty:
+            lower = bands.get('BBL_20_2.0')
+            middle = bands.get('BBM_20_2.0')
+            upper = bands.get('BBU_20_2.0')
+            if lower is not None and middle is not None and upper is not None:
+                safe_close = df['close'].replace(0, float('nan'))
+                df['bb_lower_pct'] = lower / safe_close
+                df['bb_middle_pct'] = middle / safe_close
+                df['bb_upper_pct'] = upper / safe_close
+                df['bb_width_pct'] = (upper - lower) / safe_close
         
         # Add volume moving average if enabled
         if ADVANCED_ANALYSIS.use_volume_confirmation:

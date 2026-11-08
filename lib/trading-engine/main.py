@@ -70,8 +70,9 @@ from data_provider import (
 )
 from execution import manage_trailing_stops, place_order, sync_closed_trade_outcomes
 from intelligent_position_manager import IntelligentPositionManager
-from news_provider import get_latest_high_impact_news
+from news_provider import get_latest_high_impact_news, score_news_sentiment
 from portfolio_risk_manager import portfolio_risk_manager
+from paper_trading import paper_trader
 from prediction_engine import (
     PatternRecognitionEngine,
     PricePredictionEngine,
@@ -89,10 +90,12 @@ from runtime_state import (
 from self_healing import data_quality_checker, self_healing_manager
 from strategy import (
     TradeDirection,
+    TradeSignal,
+    Trend,
     compute_indicators,
-    generate_signal,
     sentiment_from_news_result,
 )
+from strategy_orchestrator import orchestrate_strategies
 
 logger = logging.getLogger("trading_bot.main")
 _instance_lock_handle = None
@@ -107,6 +110,7 @@ def _pause_entries_unless_halted(reason: str, source: str) -> None:
 
 # Initialize advanced systems
 prediction_engine = PricePredictionEngine()
+_model_last_trained: dict[str, datetime] = {}
 pattern_engine = PatternRecognitionEngine()
 volatility_forecaster = VolatilityForecaster()
 position_manager = IntelligentPositionManager()
@@ -265,6 +269,36 @@ async def evaluate_symbol(symbol: str, tracker: LastCandleTracker) -> None:
         if not tracker.is_new_candle(symbol, latest_candle_time):
             return  # already evaluated this candle; nothing to do yet
 
+        df_h1, df_h4 = await asyncio.gather(
+            asyncio.to_thread(compute_indicators, df_h1_raw),
+            asyncio.to_thread(compute_indicators, df_h4_raw),
+        )
+
+        # Keep simulated positions managed on every new closed candle, even
+        # when entry-time, news, or strategy gates block a new proposal.
+        if not EXECUTION.live_orders_enabled:
+            with mt5_operation_lock():
+                info = mt5.symbol_info(symbol) if mt5 is not None else None
+                tick = mt5.symbol_info_tick(symbol) if mt5 is not None else None
+            if info is None:
+                raise RuntimeError(f"Paper position management lacks broker point size for {symbol}")
+            point = float(getattr(info, "point", 0.0) or 0.0)
+            spread_price = (
+                max(0.0, float(tick.ask) - float(tick.bid))
+                if tick is not None else RISK.max_spread_points * point
+            )
+            latest_bar = df_h1_raw.iloc[-1]
+            closed_paper_trades = await asyncio.to_thread(
+                paper_trader.process_closed_candle,
+                symbol,
+                latest_candle_time.isoformat(),
+                {key: float(latest_bar[key]) for key in ("open", "high", "low", "close")},
+                spread_price,
+                float(df_h1.iloc[-1]["atr"]) if not df_h1.empty else None,
+            )
+            for closed_trade in closed_paper_trades:
+                append_audit_event("paper_position_closed", closed_trade)
+
         time_block = _entry_time_block_reason()
         if time_block:
             tracker.mark_seen(symbol, latest_candle_time)
@@ -278,11 +312,6 @@ async def evaluate_symbol(symbol: str, tracker: LastCandleTracker) -> None:
             })
             add_log("INFO", f"{symbol} entry evaluation skipped: {time_block}")
             return
-
-        df_h1, df_h4 = await asyncio.gather(
-            asyncio.to_thread(compute_indicators, df_h1_raw),
-            asyncio.to_thread(compute_indicators, df_h4_raw),
-        )
 
         if df_h1.empty or df_h4.empty:
             logger.warning("%s: not enough warmed-up candle data yet, skipping.", symbol)
@@ -370,6 +399,15 @@ async def evaluate_symbol(symbol: str, tracker: LastCandleTracker) -> None:
         
         # Price prediction if enabled
         if PREDICTION.enable_price_prediction:
+            # Refresh at most daily per symbol using only the closed candle
+            # history available at this point. Prediction remains advisory;
+            # deterministic strategy and execution guards still decide trades.
+            last_trained = _model_last_trained.get(symbol)
+            if last_trained is None or (latest_candle_time.to_pydatetime() - last_trained).total_seconds() >= 24 * 3600:
+                trained = await asyncio.to_thread(prediction_engine.train_model, df_h1)
+                _model_last_trained[symbol] = latest_candle_time.to_pydatetime()
+                if not trained:
+                    logger.info("%s model refresh skipped or unavailable; using existing model/fallback", symbol)
             price_prediction = await asyncio.to_thread(prediction_engine.predict_price_move, df_h1)
             market_context["advanced_analysis"]["price_prediction"] = {
                 "direction": price_prediction.direction.value,
@@ -378,6 +416,31 @@ async def evaluate_symbol(symbol: str, tracker: LastCandleTracker) -> None:
             }
         
         news_result = await asyncio.to_thread(get_latest_high_impact_news, 10, 24)
+        news_sentiment = score_news_sentiment(news_result.items)
+        sentiment_reading = sentiment_from_news_result(news_result.items, news_result.warning)
+        strategy_decision = orchestrate_strategies(
+            symbol, df_h1, df_h4, market_regime, sentiment_reading,
+            evaluation_time=latest_candle_time.to_pydatetime(),
+        )
+        market_context["news_sentiment"] = {
+            "score": news_sentiment,
+            "method": "transparent_lexicon",
+            "headline_count": len(news_result.items),
+        }
+        market_context["strategy_orchestration"] = strategy_decision.to_dict()
+        if strategy_decision.regime.value == "high_volatility_spike":
+            decision_record = {
+                "symbol": symbol,
+                "action": "HOLD",
+                "status": "blocked",
+                "blocked_by": "high_volatility_regime",
+                "signal_reason": strategy_decision.reason,
+                "strategy_decision": strategy_decision.to_dict(),
+                "candle_time": latest_candle_time.isoformat(),
+            }
+            record_proposal(decision_record)
+            add_log("WARN", f"{symbol} entries blocked by high volatility regime")
+            return
         proposal = await propose_trade(
             symbol, market_context, news_result.items, news_result.warning
         )
@@ -399,8 +462,10 @@ async def evaluate_symbol(symbol: str, tracker: LastCandleTracker) -> None:
                 "composite": technical,
                 "label": proposal.action.value,
                 "technical": technical,
-                "sentiment": 0.0,
+                "sentiment": news_sentiment,
                 "momentum": technical,
+                "regime": strategy_decision.regime.value,
+                "strategy": strategy_decision.selected_strategy,
             }
         )
         add_log("INFO", f"{symbol} AI {proposal.action.value}: {proposal.reasoning}")
@@ -416,6 +481,14 @@ async def evaluate_symbol(symbol: str, tracker: LastCandleTracker) -> None:
             "reasoning": proposal.reasoning,
             "status": "received",
             "candle_time": latest_candle_time.isoformat(),
+            "market_regime": strategy_decision.regime.value,
+            "strategy_decision": strategy_decision.to_dict(),
+            "trigger_evidence": {
+                "rsi": float(h1_last["rsi"]),
+                "atr": float(h1_last["atr"]),
+                "ema_fast": float(h1_last[f"ema_{INDICATORS.ema_fast}"]),
+                "ema_slow": float(h1_last[f"ema_{INDICATORS.ema_slow}"]),
+            },
         }
 
         if control["status"] != "RUNNING" or not control["entriesAllowed"]:
@@ -437,14 +510,14 @@ async def evaluate_symbol(symbol: str, tracker: LastCandleTracker) -> None:
             return
 
         if direction in (TradeDirection.BUY, TradeDirection.SELL):
-            signal = generate_signal(
-                symbol,
-                df_h1,
-                df_h4,
-                sentiment=sentiment_from_news_result(news_result.items, news_result.warning),
-                evaluation_time=latest_candle_time.to_pydatetime(),
+            signal = TradeSignal(
+                strategy_decision.direction,
+                strategy_decision.reason,
+                Trend.BULLISH if strategy_decision.direction == TradeDirection.BUY else Trend.BEARISH if strategy_decision.direction == TradeDirection.SELL else Trend.NEUTRAL,
+                sentiment_reading.score,
+                float(h1_last["atr"]),
             )
-            if news_result.warning:
+            if news_result.warning and STRATEGY.require_news_feed:
                 signal.direction = TradeDirection.NONE
                 signal.reason = f"News feed warning: {news_result.warning}"
             if signal.direction != direction:
@@ -483,11 +556,13 @@ async def evaluate_symbol(symbol: str, tracker: LastCandleTracker) -> None:
                 "signal_id": hashlib.sha256(
                     f"{symbol.upper()}|{latest_candle_time.isoformat()}|{direction.value}".encode()
                 ).hexdigest()[:16],
+                "direction": direction.value,
                 "candle_time": latest_candle_time.isoformat(),
                 "ai_confidence_score": proposal.confidence_score,
                 "ai_market_context": market_context,
                 "live_news": news_result.items,
                 "news_warning": news_result.warning,
+                "strategy_decision": strategy_decision.to_dict(),
                 "advanced_analysis": market_context.get("advanced_analysis", {}),
                 "volume_adjustment": adjusted_volume != proposal.volume
             }
@@ -495,6 +570,32 @@ async def evaluate_symbol(symbol: str, tracker: LastCandleTracker) -> None:
                 place_order, symbol, direction, float(h1_last["atr"]), proposal.reasoning,
                 audit_context, adjusted_volume, proposal.stop_loss, proposal.take_profit,
             )
+            paper_fill: dict[str, object] | None = None
+            if result and result.get("paper"):
+                request = result.get("request", {})
+                with mt5_operation_lock():
+                    info = mt5.symbol_info(symbol) if mt5 is not None else None
+                if info is None:
+                    raise RuntimeError(f"Paper fill lacks broker contract specification for {symbol}")
+                tick_size = float(getattr(info, "trade_tick_size", 0.0) or 0.0)
+                tick_value = float(getattr(info, "trade_tick_value", 0.0) or 0.0)
+                paper_fill = await asyncio.to_thread(
+                    paper_trader.open_position,
+                    signal_id=audit_context["signal_id"],
+                    symbol=symbol,
+                    direction=direction.value,
+                    volume=float(request["volume"]),
+                    entry_price=float(request["price"]),
+                    stop_loss=float(request["sl"]),
+                    take_profit=float(request["tp"]),
+                    atr=float(h1_last["atr"]),
+                    cash_per_price_unit_per_lot=tick_value / tick_size if tick_size > 0 else 0.0,
+                    point=float(getattr(info, "point", 0.0) or 0.0),
+                    strategy=strategy_decision.selected_strategy,
+                    candle_time=latest_candle_time.isoformat(),
+                    reasoning=proposal.reasoning,
+                )
+                proposal_record["paper_simulation"] = paper_fill
             if result and result.get("order") and EXECUTION.live_orders_enabled:
                 record_order(
                     {
@@ -507,6 +608,9 @@ async def evaluate_symbol(symbol: str, tracker: LastCandleTracker) -> None:
                         "tp": float(result.get("tp") or 0.0),
                         "atr": float(h1_last["atr"]),
                         "reason": proposal.reasoning,
+                        "strategy": strategy_decision.selected_strategy,
+                        "regime": strategy_decision.regime.value,
+                        "signal_id": audit_context["signal_id"],
                         "pnl": 0.0,
                         "status": "filled",
                     }

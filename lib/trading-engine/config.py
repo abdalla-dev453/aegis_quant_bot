@@ -354,6 +354,15 @@ class StrategyConfig:
     # confluence authorizes direction. News availability remains a separate gate.
     require_sentiment_feed: bool = os.getenv("REQUIRE_SENTIMENT_FEED", "false").lower() == "true"
     require_news_feed: bool = os.getenv("REQUIRE_NEWS_FEED", "true").lower() == "true"
+    enable_trend_following: bool = os.getenv("ENABLE_TREND_FOLLOWING", "true").lower() == "true"
+    enable_mean_reversion: bool = os.getenv("ENABLE_MEAN_REVERSION", "true").lower() == "true"
+    enable_arbitrage: bool = os.getenv("ENABLE_ARBITRAGE", "false").lower() == "true"
+    trend_weight_directional: float = _env_float("TREND_WEIGHT_DIRECTIONAL", 0.80)
+    mean_weight_directional: float = _env_float("MEAN_WEIGHT_DIRECTIONAL", 0.05)
+    trend_weight_sideways: float = _env_float("TREND_WEIGHT_SIDEWAYS", 0.10)
+    mean_weight_sideways: float = _env_float("MEAN_WEIGHT_SIDEWAYS", 0.80)
+    strategy_vote_threshold: float = _env_float("STRATEGY_VOTE_THRESHOLD", 0.25)
+    atr_spike_multiple: float = _env_float("ATR_SPIKE_MULTIPLE", 2.5)
     sentiment_bullish_threshold: float = 0.5
     sentiment_bearish_threshold: float = -0.5
     loop_poll_seconds: int = 15  # how often the main loop checks for a new closed candle
@@ -365,6 +374,22 @@ class StrategyConfig:
     weekend_open_sunday_hour_utc: int = 22         # 22:00 UTC Sunday
 
     def validate(self) -> None:
+        weights = (
+            self.trend_weight_directional,
+            self.mean_weight_directional,
+            self.trend_weight_sideways,
+            self.mean_weight_sideways,
+            self.strategy_vote_threshold,
+            self.atr_spike_multiple,
+        )
+        if any(not math.isfinite(value) or value < 0.0 for value in weights):
+            raise ValueError("Strategy weights and thresholds must be finite and non-negative")
+        if self.strategy_vote_threshold <= 0.0 or self.atr_spike_multiple <= 1.0:
+            raise ValueError("Strategy vote threshold must be positive and ATR_SPIKE_MULTIPLE must exceed 1")
+        if not self.enable_trend_following and not self.enable_mean_reversion:
+            raise ValueError("At least one executable strategy must be enabled")
+        if self.enable_arbitrage:
+            raise ValueError("Arbitrage requires a configured multi-venue market-data and execution adapter")
         for name, minute in (
             ("ROLLOVER_START_MINUTE_UTC", self.rollover_start_minute_utc),
             ("ROLLOVER_END_MINUTE_UTC", self.rollover_end_minute_utc),
@@ -426,7 +451,7 @@ class AdvancedAnalysisConfig:
 @dataclass(frozen=True)
 class PredictionConfig:
     # Price prediction
-    enable_price_prediction: bool = False  # Opt-in feature
+    enable_price_prediction: bool = os.getenv("ENABLE_PRICE_PREDICTION", "false").lower() == "true"  # Opt-in feature
     prediction_lookahead_bars: int = 5
     prediction_confidence_threshold: float = 0.6
     
@@ -441,7 +466,7 @@ class PredictionConfig:
     garch_model_enabled: bool = False  # Requires additional dependencies
     
     # Ensemble AI
-    enable_ensemble_ai: bool = False  # Opt-in feature
+    enable_ensemble_ai: bool = os.getenv("ENABLE_ENSEMBLE_AI", "false").lower() == "true"  # Opt-in feature
     ai_weight_primary: float = 0.7
     ai_weight_secondary: float = 0.3
 
