@@ -18,7 +18,7 @@ import pandas as pd
 import pandas_ta as ta
 
 from config import INDICATORS, NEWS_CONFIG, STRATEGY
-from news_provider import get_latest_high_impact_news
+from news_provider import get_latest_high_impact_news, score_news_sentiment
 
 logger = logging.getLogger("trading_bot.strategy")
 
@@ -224,7 +224,7 @@ def sentiment_from_news_result(
         return _neutral_reading(feed_available=False)
     minutes = (event_time.astimezone(UTC) - datetime.now(UTC)).total_seconds() / 60.0
     return SentimentReading(
-        score=0.0,
+        score=score_news_sentiment(items),
         headline_count=len(items),
         next_high_impact_event=item.get("title"),
         minutes_to_next_event=minutes,

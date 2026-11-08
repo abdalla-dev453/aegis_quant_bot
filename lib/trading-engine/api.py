@@ -65,6 +65,8 @@ from metrics import (
 )
 from news_provider import get_latest_high_impact_news
 from portfolio_risk_manager import portfolio_risk_manager
+from paper_trading import paper_trader
+from strategy_attribution import report as strategy_attribution_report
 from recovery import disk_space_status, reconcile_after_restart
 from runtime_state import (
     add_log,
@@ -673,7 +675,31 @@ def orders() -> list[dict[str, Any]]:
 
 @app.get("/api/trade-analysis", dependencies=[Depends(protected)])
 def trade_analysis() -> dict[str, Any]:
-    return read().get("trade_analysis", {"summary": {"totalTrades": 0, "netPnl": 0.0}, "recentTrades": []})
+    if not EXECUTION.live_orders_enabled:
+        paper = paper_trader.report()
+        return {
+            "summary": {
+                "totalTrades": paper["closed_trade_count"],
+                "netPnl": paper["net_realized_pnl"],
+                "strategyAttribution": paper["strategy_attribution"],
+            },
+            "recentTrades": paper["closed_trades"][-50:],
+        }
+    analysis = read().get("trade_analysis", {"summary": {"totalTrades": 0, "netPnl": 0.0}, "recentTrades": []})
+    analysis.setdefault("summary", {})["strategyAttribution"] = strategy_attribution_report()["strategy_attribution"]
+    return analysis
+
+
+@app.get("/api/paper/performance", dependencies=[Depends(protected)])
+def paper_performance() -> dict[str, Any]:
+    return paper_trader.report()
+
+
+@app.get("/api/strategy-attribution", dependencies=[Depends(protected)])
+def strategy_attribution() -> dict[str, Any]:
+    if not EXECUTION.live_orders_enabled:
+        return paper_trader.report()["strategy_attribution"]
+    return strategy_attribution_report()
 
 
 @app.get("/api/confluence", dependencies=[Depends(protected)])
@@ -710,6 +736,19 @@ def calendar() -> dict[str, Any]:
 
 @app.get("/api/performance", dependencies=[Depends(protected)])
 def performance() -> dict[str, Any]:
+    if not EXECUTION.live_orders_enabled:
+        paper = paper_trader.report()
+        paper_trades = paper["closed_trades"]
+        wins = [float(row["net_pnl"]) for row in paper_trades if float(row["net_pnl"]) > 0]
+        losses = [float(row["net_pnl"]) for row in paper_trades if float(row["net_pnl"]) < 0]
+        return {
+            "winRatePct": paper["win_rate_pct"],
+            "profitFactor": paper["profit_factor"] or 0.0,
+            "totalTrades": paper["closed_trade_count"],
+            "avgWin": sum(wins) / len(wins) if wins else 0.0,
+            "avgLoss": sum(losses) / len(losses) if losses else 0.0,
+            "mode": "paper_simulation",
+        }
     try:
         results = [float(row["net_pnl"]) for row in _closed_position_results()]
     except MT5ConnectionError:
@@ -729,6 +768,8 @@ def performance() -> dict[str, Any]:
 
 @app.get("/api/equity-curve", dependencies=[Depends(protected)])
 def equity_curve() -> list[dict[str, Any]]:
+    if not EXECUTION.live_orders_enabled:
+        return paper_trader.report()["equity_curve"]
     try:
         info = _account()
         deals = _closed_position_results(days=30)

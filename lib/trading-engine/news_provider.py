@@ -36,6 +36,11 @@ _HIGH_IMPACT_TERMS = (
     "boe", "boj", "tariff", "sanction", "war", "emergency",
 )
 _MEDIUM_IMPACT_TERMS = ("pmi", "retail sales", "manufacturing", "bond", "yield")
+# Small, transparent lexicon used as a deterministic baseline. It is not an
+# NLP model; callers retain the raw source text and can substitute a vetted
+# provider without changing the strategy interface.
+_POSITIVE_TERMS = ("beat", "growth", "strong", "rally", "surge", "upgrade", "profit", "optimistic", "easing")
+_NEGATIVE_TERMS = ("miss", "contraction", "weak", "selloff", "slump", "downgrade", "loss", "crisis", "hawkish", "recession")
 _CURRENCIES = ("USD", "EUR", "GBP", "JPY", "CHF", "AUD", "CAD", "NZD", "XAU")
 _cache_lock = Lock()
 _cache: tuple[float, NewsFetchResult] | None = None
@@ -45,6 +50,19 @@ _cache: tuple[float, NewsFetchResult] | None = None
 class NewsFetchResult:
     items: list[dict[str, str]]
     warning: str | None = None
+
+
+def score_news_sentiment(items: Iterable[dict[str, str]]) -> float:
+    """Return a bounded, auditable headline polarity score in [-1, 1]."""
+    scores: list[float] = []
+    for item in items:
+        text = f"{item.get('title', '')} {item.get('summary', '')}".lower()
+        positive = sum(text.count(term) for term in _POSITIVE_TERMS)
+        negative = sum(text.count(term) for term in _NEGATIVE_TERMS)
+        total = positive + negative
+        if total:
+            scores.append((positive - negative) / total)
+    return max(-1.0, min(1.0, sum(scores) / len(scores))) if scores else 0.0
 
 
 def _clean(value: object, fallback: str = "") -> str:

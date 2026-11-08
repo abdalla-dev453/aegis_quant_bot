@@ -40,6 +40,7 @@ from data_provider import (
 )
 from metrics import ORDER_EXECUTION_LATENCY, ORDERS_PLACED, PILOT_FILLED_ORDERS
 from runtime_state import add_log, control_state, set_control
+from strategy_attribution import record_closed_position, record_open_position
 from strategy import TradeDirection
 
 logger = logging.getLogger("trading_bot.execution")
@@ -411,7 +412,10 @@ def _position_identifier_from_result(result: Any, symbol: str) -> int | None:
     return None
 
 
-def _record_fill_risk_or_halt(result: Any, symbol: str, risk_distance: float) -> bool:
+def _record_fill_risk_or_halt(
+    result: Any, symbol: str, risk_distance: float,
+    audit_context: dict[str, Any] | None = None,
+) -> bool:
     """Persist risk by stable position ID, halting entries if mapping fails."""
     position_id = _position_identifier_from_result(result, symbol)
     if position_id is None:
@@ -425,8 +429,21 @@ def _record_fill_risk_or_halt(result: Any, symbol: str, risk_distance: float) ->
         return False
     try:
         _record_original_risk(position_id, risk_distance)
-    except OSError as exc:
-        reason = f"Filled {symbol} position {position_id} risk state could not be persisted: {exc}"
+        context = audit_context or {}
+        decision = context.get("strategy_decision") or {}
+        record_open_position(position_id, {
+            "signal_id": str(context.get("signal_id", "")),
+            "strategy": str(decision.get("selected_strategy", "unattributed")),
+            "symbol": symbol,
+            "direction": str(context.get("direction", "unknown")),
+            "entry_price": float(getattr(result, "price", 0.0) or 0.0),
+            "volume": float(getattr(result, "volume", 0.0) or 0.0),
+            "opened_at": datetime.datetime.now(datetime.UTC).isoformat(),
+            "regime": str(decision.get("regime", "unknown")),
+            "reason": str(decision.get("reason", ""))[:1000],
+        })
+    except Exception as exc:
+        reason = f"Filled {symbol} position {position_id} risk/attribution state could not be persisted: {exc}"
         logger.critical(reason)
         add_log("ERROR", reason)
         set_control("PAUSED", reason=reason, source="POSITION_RECONCILIATION")
@@ -867,6 +884,7 @@ def sync_closed_trade_outcomes() -> int:
             with _daily_guard_lock:
                 if position_id in _processed_closed_positions:
                     continue
+                record_closed_position(position_id, pnl, closed_at_msc)
                 append_audit_event("position_closed", {
                     "position_id": position_id,
                     "net_pnl": pnl,
@@ -1269,6 +1287,12 @@ def place_order(
         tp_distance = abs(tp - entry_price)
         maximum_stop_distance = max(atr * RISK.max_stop_atr_multiplier, sym.min_stop_points)
         reward_risk = tp_distance / sl_distance if sl_distance > 0 else 0.0
+        # Estimate round-trip spread and configured adverse execution slippage
+        # before accepting the trade. Commission is already included in cash
+        # risk sizing; this check focuses on the price-distance reward budget.
+        estimated_price_cost = (float(tick.ask) - float(tick.bid)) + 2.0 * RISK.deviation_points * float(sym.info.point)
+        net_reward_distance = tp_distance - estimated_price_cost
+        cost_adjusted_reward_risk = net_reward_distance / (sl_distance + estimated_price_cost) if net_reward_distance > 0 else 0.0
         if sl_distance <= 0 or sl_distance > maximum_stop_distance:
             raise OrderError(
                 f"Stop distance {sl_distance:.8f} exceeds bounded maximum {maximum_stop_distance:.8f}"
@@ -1277,6 +1301,11 @@ def place_order(
             raise OrderError(
                 f"Reward/risk ratio {reward_risk:.2f} is outside configured bounds "
                 f"[{RISK.min_reward_risk_ratio:.2f}, {RISK.max_reward_risk_ratio:.2f}]"
+            )
+        if cost_adjusted_reward_risk < RISK.min_reward_risk_ratio:
+            raise OrderError(
+                f"Estimated spread/slippage leaves cost-adjusted reward/risk "
+                f"{cost_adjusted_reward_risk:.2f}, below minimum {RISK.min_reward_risk_ratio:.2f}"
             )
         max_risk_lots = calculate_lot_size(symbol, sl_distance, direction)
         lots = requested_volume if requested_volume is not None else max_risk_lots
@@ -1506,7 +1535,7 @@ def place_order(
         logger.critical(reason)
         add_log("ERROR", reason)
         set_control("PAUSED", reason=reason, source="PARTIAL_FILL_RECOVERY")
-        _record_fill_risk_or_halt(result, symbol, sl_distance)
+        _record_fill_risk_or_halt(result, symbol, sl_distance, audit_context)
         _record_filled_trade()
         _update_execution_intent(signal_id, "PARTIAL", order=int(result.order or 0), deal=int(result.deal or 0), filled_volume=float(result.volume or 0.0))
         partial_result = result._asdict()
@@ -1581,7 +1610,7 @@ def place_order(
         result.order,
         slippage,
     )
-    risk_state_saved = _record_fill_risk_or_halt(result, symbol, sl_distance)
+    risk_state_saved = _record_fill_risk_or_halt(result, symbol, sl_distance, audit_context)
     _record_filled_trade()
     if getattr(RISK, "pilot_mode_enabled", False):
         global _pilot_fills_count, _pilot_review_halted

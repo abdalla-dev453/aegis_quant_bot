@@ -21,8 +21,7 @@ logger = logging.getLogger("trading_bot.prediction_engine")
 # Optional ML dependencies
 try:
     import joblib
-    from sklearn.ensemble import GradientBoostingClassifier
-    from sklearn.model_selection import train_test_split
+    from sklearn.ensemble import GradientBoostingClassifier, RandomForestClassifier
     from sklearn.preprocessing import StandardScaler
     ML_AVAILABLE = True
 except ImportError:
@@ -93,9 +92,11 @@ class PricePredictionEngine:
     
     def __init__(self):
         self.model = None
+        self.secondary_model = None
         self.scaler = None
         self.model_path = Path(__file__).parent / "models" / "price_predictor.pkl"
         self.scaler_path = Path(__file__).parent / "models" / "price_scaler.pkl"
+        self.secondary_model_path = Path(__file__).parent / "models" / "price_predictor_secondary.pkl"
         self.ml_enabled = ML_AVAILABLE and PREDICTION.enable_price_prediction
         
         if self.ml_enabled:
@@ -113,6 +114,8 @@ class PricePredictionEngine:
             if self.model_path.exists() and self.scaler_path.exists():
                 self.model = joblib.load(self.model_path)
                 self.scaler = joblib.load(self.scaler_path)
+                if self.secondary_model_path.exists():
+                    self.secondary_model = joblib.load(self.secondary_model_path)
                 logger.info("Loaded existing prediction model")
             else:
                 self._initialize_model()
@@ -131,6 +134,11 @@ class PricePredictionEngine:
             max_depth=5,
             random_state=42
         )
+        if PREDICTION.enable_ensemble_ai:
+            self.secondary_model = RandomForestClassifier(
+                n_estimators=150, min_samples_leaf=5, class_weight="balanced_subsample",
+                random_state=43, n_jobs=1,
+            )
         logger.info("Initialized new prediction model")
     
     def _extract_features(self, df: pd.DataFrame) -> np.ndarray:
@@ -225,9 +233,13 @@ class PricePredictionEngine:
             if len(class_counts) < 2 or min(class_counts.values()) < 5:
                 logger.warning("Refusing ML training: each class needs at least 5 samples (%s)", class_counts)
                 return False
-            X_train, X_test, y_train, y_test = train_test_split(
-                X, y, test_size=0.2, random_state=42, stratify=y
-            )
+            # Keep the newest observations out of training to avoid temporal
+            # leakage from a shuffled split.
+            split = max(1, min(len(X) - 1, int(len(X) * 0.8)))
+            X_train, X_test = X[:split], X[split:]
+            y_train, y_test = y[:split], y[split:]
+            if len(set(y_train)) < 2 or len(set(y_test)) < 1:
+                return False
 
             # Scale features
             X_train_scaled = self.scaler.fit_transform(X_train)
@@ -235,10 +247,21 @@ class PricePredictionEngine:
 
             # Train model
             self.model.fit(X_train_scaled, y_train)
+            if PREDICTION.enable_ensemble_ai:
+                if self.secondary_model is None:
+                    self.secondary_model = RandomForestClassifier(
+                        n_estimators=150, min_samples_leaf=5, class_weight="balanced_subsample",
+                        random_state=43, n_jobs=1,
+                    )
+                self.secondary_model.fit(X_train_scaled, y_train)
 
             # Evaluate
             train_score = self.model.score(X_train_scaled, y_train)
-            test_score = self.model.score(X_test_scaled, y_test)
+            if self.secondary_model is not None:
+                test_proba = (self.model.predict_proba(X_test_scaled) + self.secondary_model.predict_proba(X_test_scaled)) / 2.0
+                test_score = float((self.model.classes_[test_proba.argmax(axis=1)] == y_test).mean())
+            else:
+                test_score = self.model.score(X_test_scaled, y_test)
 
             logger.info(f"Model trained - Train score: {train_score:.3f}, Test score: {test_score:.3f}")
 
@@ -246,6 +269,8 @@ class PricePredictionEngine:
             self.model_path.parent.mkdir(parents=True, exist_ok=True)
             joblib.dump(self.model, self.model_path)
             joblib.dump(self.scaler, self.scaler_path)
+            if self.secondary_model is not None:
+                joblib.dump(self.secondary_model, self.secondary_model_path)
 
             return True
 
@@ -293,12 +318,17 @@ class PricePredictionEngine:
             try:
                 features_scaled = self.scaler.transform(features)
                 prediction_proba = self.model.predict_proba(features_scaled)[0]
+                if self.secondary_model is not None:
+                    secondary = self.secondary_model.predict_proba(features_scaled)[0]
+                    classes = list(self.model.classes_)
+                    secondary_by_class = dict(zip(self.secondary_model.classes_, secondary))
+                    prediction_proba = (prediction_proba + np.asarray([secondary_by_class.get(label, 0.0) for label in classes])) / 2.0
             except Exception:  # noqa: BLE001 - catch any failure
                 # Model not trained yet, use fallback
                 return self._fallback_prediction(df, lookahead_bars)
 
             # Get prediction
-            prediction = self.model.predict(features_scaled)[0]
+            prediction = self.model.classes_[int(np.argmax(prediction_proba))]
 
             # Map prediction to direction
             if prediction == 1:

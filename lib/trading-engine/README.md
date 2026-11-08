@@ -6,9 +6,9 @@ OpenAI produces schema-validated proposals; deterministic strategy, portfolio,
 broker, and execution checks remain authoritative. Do not attach the standalone
 MQL5 EAs or enable the EA bridge as another executor on the same account.
 
-`TRADING_MODE=paper` is the default: it performs data, AI, and broker preflight
-checks but suppresses `order_send`. See `../../docs/PRE_DEPLOYMENT_RELEASE_PLAN.md`
-before a demo or live rollout.
+`TRADING_MODE=paper` is the default: orders pass the broker preflight, then use
+a durable local simulator; the simulator never calls `order_send`. See
+`../../docs/PRE_DEPLOYMENT_RELEASE_PLAN.md` before a demo or live rollout.
 
 ## Setup
 
@@ -55,6 +55,26 @@ mode. Use the theme menu in the top bar to choose `Light`, `Dark`, or `System`;
 the selection is saved in the browser. `python main.py` starts both the API
 and the Python trading loop.
 
+Paper fills and candle-based exits persist to `PAPER_LEDGER_FILE` (default
+`paper_trades.json`). Stops are evaluated before targets when both are crossed
+inside one bar; commissions, adverse slippage, and closed-candle trailing-stop
+updates are included. The protected
+`/api/paper/performance` endpoint reports equity, drawdown, strategy attribution,
+and qualification progress. Qualification requires at least 90 observed days,
+30 closed trades, profit factor of 1.2, drawdown within the configured cap, and
+three consecutive completed months of positive alpha against the configured
+benchmark. Eligibility only requests operator review; it never changes
+`TRADING_MODE`.
+
+On the target Windows host, install `requirements.txt`, pin all expected account
+fields to the **demo** account, set `TRADING_MODE=live` only for the supervised
+demo preflight, then run `python qualify_demo_account.py`. The script imports
+the full API/loop, checks dependencies, account pins, symbol preflight, recovery,
+risk latches, execution intents, and audit integrity, writes a protected JSON
+report, and never sends an order. A passing preflight is not proof of strategy
+profitability; follow the demo observation and release gates in the release
+plan before considering funded trading.
+
 ## File map
 
 | File               | Responsibility                                                               |
@@ -62,10 +82,64 @@ and the Python trading loop.
 | `config.py`        | All settings — credentials, symbols, indicator/risk params. No side effects. |
 | `data_provider.py` | MT5 connection lifecycle, reconnection, candle/account data fetching.        |
 | `strategy.py`      | Closed-candle indicator computation used as AI market context.                |
+| `strategy_orchestrator.py` | Regime-aware specialist strategy votes and deterministic blending.       |
+| `paper_trading.py` | Durable simulated fills, stop/target exits, equity curve, and qualification report. |
+| `strategy_attribution.py` | Idempotent durable strategy attribution for realized MT5 P&L.          |
 | `ai_engine.py`     | GPT-4o JSON-mode call, Pydantic proposal validation, fail-closed HOLD.       |
 | `news_provider.py` | MT5 calendar/news adapter, NewsAPI/Yahoo fallback, cleaning and caching.     |
 | `execution.py`     | Risk validation, MT5 `order_send`, and trailing stop management.              |
 | `main.py`          | Async loop — polls closed candles and dispatches validated AI proposals.      |
+
+## Advanced feature boundaries
+
+- `strategy_orchestrator.py` classifies directional bull/bear, sideways,
+  uncertain, and high-volatility-spike states. It weights a trend-following
+  strategy more heavily in directional regimes and a Bollinger/RSI
+  mean-reversion strategy in sideways regimes. A volatility spike blocks new
+  entries. Signals still pass through the AI proposal match, deterministic
+  policy, portfolio exposure, and broker validation gates. The arbitrage vote
+  is unavailable: this deployment has one MT5 venue and no cross-venue price
+  feed.
+  Switches and weights are configurable with `ENABLE_TREND_FOLLOWING`,
+  `ENABLE_MEAN_REVERSION`, `TREND_WEIGHT_DIRECTIONAL`,
+  `MEAN_WEIGHT_DIRECTIONAL`, `TREND_WEIGHT_SIDEWAYS`, and
+  `MEAN_WEIGHT_SIDEWAYS`. Setting `ENABLE_ARBITRAGE=true` fails configuration
+  validation until a multi-venue adapter exists.
+- The H1/H4 feature pipeline includes EMA, RSI, ATR, MACD, ADX, volume, and
+  normalized Bollinger-band fields. Headline polarity is a small transparent
+  lexicon baseline, not a trained NLP model; the source text and feed warning
+  are still passed through for context. News sentiment is informative and is
+  not allowed to override deterministic strategy/risk gates.
+- The optional prediction engine can average a gradient-boosting classifier
+  and a random forest. Its holdout is chronological. When price prediction is
+  enabled, the model refreshes no more than once per day and trains only on
+  closed candles. This model is advisory; it does not replace the proposal,
+  strategy, or broker checks. Keep it disabled until validated on out-of-sample
+  broker data.
+- Volatility targeting reduces or adjusts proposal size using recent return
+  volatility; final volume remains capped by stop-risk sizing, broker limits,
+  aggregate exposure, and margin checks. The code does not use a Kelly fraction
+  because it has no validated, stable edge estimate.
+- The execution path estimates spread and configured slippage before entry and
+  blocks a trade when cost-adjusted reward/risk falls below its configured
+  floor. It currently submits MT5 market orders. Passive limit/iceberg
+  execution needs a separate pending-order lifecycle, cancellation/reconcile
+  support, and broker capability checks; no iceberg support is advertised by
+  this MT5 adapter. Crypto on-chain inputs likewise require a provider and
+  symbol-specific data contract that this FX/MT5 deployment does not have.
+- MT5 request/acknowledgement latency is already exported as a Prometheus
+  histogram. It is an operational signal, not a high-frequency latency
+  guarantee.
+- Decision audit events include strategy votes, weights, regime, indicator
+  evidence, proposal, and broker request/response references. The existing
+  order intent journal remains the execution recovery source of truth. This
+  low-frequency, single-terminal service does not yet provide a liquidity-aware
+  multi-venue smart router or exchange-depth adaptive OMS queue.
+- Paper mode performs broker preflight, persists simulated fills and exits, and
+  reports benchmark-relative qualification progress. Simulated fills are not
+  broker fills and do not prove execution quality. Paper mode never promotes
+  itself to live; live mode remains an explicit setting behind account pinning,
+  operator control, demo observation, and pre-deployment release gates.
 
 ## Known limitations to address before going live
 
@@ -90,10 +164,11 @@ and the Python trading loop.
    partial closes and persists position IDs to avoid counting twice. A history
    outage pauses entries. Qualify this behavior against the broker's actual
    history records before relying on it in a funded account.
-6. Paper mode suppresses new entries and automatic trailing-stop modifications.
-   HALTED also disables automatic position management. The explicit,
-   authenticated close-positions operator action remains available in either
-   execution mode and submits broker market orders for bot-owned positions.
+6. Paper mode manages simulated entries, exits, and trailing stops from closed
+   candles. These simulations do not modify broker positions. HALTED disables
+   automatic position management. The explicit, authenticated close-positions
+   operator action remains available in either execution mode and submits
+   broker market orders for bot-owned positions.
 7. The dashboard reports execution mode separately from RUNNING/PAUSED/HALTED
    operator control state. Re-arming HALTED through the dashboard requires
    confirmation; direct authenticated API control changes remain possible.
