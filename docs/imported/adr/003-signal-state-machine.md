@@ -35,6 +35,8 @@ We define an immutable, deterministic state machine for all trading signals iden
 
 - Any transition outside this state graph is illegal and rejected at the database / API layer.
 - Terminal states (`EXECUTED`, `REJECTED`, `EXPIRED`) are immutable.
+- If an EA reports a final outcome directly from `DELIVERED`, the API records an inferred `ACKED` event before the terminal event.
+- Repeated acknowledgments for the current terminal outcome are idempotent and do not add duplicate events.
 
 ### 2. Idempotency Invariants
 1. **Database Unique Constraints**: `signal_events` has a unique constraint `(signal_id, to_state)`. A signal cannot transition to the same state twice.

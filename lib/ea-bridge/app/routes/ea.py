@@ -6,13 +6,12 @@ from decimal import Decimal
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Request
 from redis.asyncio import Redis
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette import status
 
-from app.config import Settings, get_settings
 from app.contracts import (
     EAPairRequest,
     EAPairResponse,
@@ -51,7 +50,6 @@ router = APIRouter(prefix="/ea/v1", tags=["ea"])
 
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
 RedisDep = Annotated[Redis, Depends(get_redis)]
-SettingsDep = Annotated[Settings, Depends(get_settings)]
 CurrentDeviceDep = Annotated[AuthenticatedDevice, Depends(get_current_device)]
 
 
@@ -66,29 +64,34 @@ async def pair_device(
     request: Request,
     session: SessionDep,
     redis: RedisDep,
-    settings: SettingsDep,
 ) -> EAPairResponse:
     client_ip = request.client.host if request.client else "unknown"
     await enforce_rate_limit(redis, f"rate:ea:pair:{client_ip}", 10)
 
     code_hash = sha256_hex(payload.code)
-    pairing_code = await session.scalar(
-        select(PairingCode).where(
+    now = datetime.now(UTC)
+    user_id = await session.scalar(
+        update(PairingCode)
+        .where(
             PairingCode.code_hash == code_hash,
             PairingCode.consumed_at.is_(None),
-            PairingCode.expires_at > datetime.now(UTC),
+            PairingCode.expires_at > now,
         )
+        .values(consumed_at=now)
+        .returning(PairingCode.user_id)
     )
-    if pairing_code is None:
-        raise APIError("invalid_pairing_code", "Pairing code is invalid or expired", status.HTTP_401_UNAUTHORIZED)
-
-    pairing_code.consumed_at = datetime.now(UTC)
+    if user_id is None:
+        raise APIError(
+            "invalid_pairing_code",
+            "Pairing code is invalid or expired",
+            status.HTTP_401_UNAUTHORIZED,
+        )
 
     raw_device_token = secrets.token_hex(32)  # 256-bit entropy
     token_hash = sha256_hex(raw_device_token)
 
     device = Device(
-        user_id=pairing_code.user_id,
+        user_id=user_id,
         token_hash=token_hash,
         terminal_build=payload.terminal_build,
         broker=payload.broker,
@@ -103,7 +106,7 @@ async def pair_device(
     await session.flush()
 
     risk_profile = RiskProfile(
-        user_id=pairing_code.user_id,
+        user_id=user_id,
         device_id=device.id,
         risk_per_trade_pct=Decimal("0.5000"),
         max_daily_loss_pct=Decimal("2.0000"),
@@ -115,7 +118,7 @@ async def pair_device(
 
     session.add(
         AuditLog(
-            user_id=pairing_code.user_id,
+            user_id=user_id,
             device_id=device.id,
             event_type="device.paired",
             action="PAIR",
@@ -131,7 +134,7 @@ async def pair_device(
 
     await publish_user_event(
         redis,
-        pairing_code.user_id,
+        user_id,
         "device.paired",
         {
             "device_id": str(device.id),
@@ -152,7 +155,10 @@ async def pair_device(
 @router.post(
     "/heartbeat",
     response_model=HeartbeatResponse,
-    responses={401: {"model": ErrorResponse}},
+    responses={
+        401: {"model": ErrorResponse},
+        422: {"model": ErrorResponse},
+    },
 )
 async def heartbeat(
     payload: HeartbeatRequest,
@@ -162,6 +168,25 @@ async def heartbeat(
 ) -> HeartbeatResponse:
     device = current_device.device
     now = datetime.now(UTC)
+
+    position_ids = [position.external_position_id for position in payload.positions]
+    if payload.snapshot.open_positions_count != len(position_ids):
+        raise APIError(
+            "position_snapshot_mismatch",
+            "Snapshot position count does not match the supplied positions",
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            {
+                "declared_count": payload.snapshot.open_positions_count,
+                "received_count": len(position_ids),
+            },
+        )
+    if len(set(position_ids)) != len(position_ids):
+        raise APIError(
+            "duplicate_position_id",
+            "The positions list contains duplicate position IDs",
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+        )
+
     device.last_seen_at = now
 
     snapshot = AccountSnapshot(
@@ -171,32 +196,38 @@ async def heartbeat(
         margin=payload.snapshot.margin,
         free_margin=payload.snapshot.free_margin,
         margin_level=payload.snapshot.margin_level,
-        open_positions_count=len(payload.positions),
+        open_positions_count=payload.snapshot.open_positions_count,
         account_currency=payload.snapshot.account_currency,
         leverage=payload.snapshot.leverage,
         captured_at=payload.snapshot.captured_at,
     )
     session.add(snapshot)
 
-    # Update open positions
+    # Update current and previously closed positions by their stable external ID.
     existing_positions = list(
-        await session.scalars(
-            select(Position).where(Position.device_id == device.id, Position.is_open.is_(True))
-        )
+        await session.scalars(select(Position).where(Position.device_id == device.id))
     )
     existing_map = {pos.external_position_id: pos for pos in existing_positions}
-    incoming_ids = set()
+    incoming_ids = set(position_ids)
 
     for pos_in in payload.positions:
-        incoming_ids.add(pos_in.external_position_id)
         if pos_in.external_position_id in existing_map:
             pos = existing_map[pos_in.external_position_id]
+            pos.symbol = pos_in.symbol
+            pos.side = pos_in.side.value
+            pos.volume = pos_in.volume
+            pos.entry_price = pos_in.entry_price
             pos.current_price = pos_in.current_price
             pos.stop_loss = pos_in.stop_loss
             pos.take_profit = pos_in.take_profit
             pos.unrealized_pnl = pos_in.unrealized_pnl
             pos.swap = pos_in.swap
+            if "magic_number" in pos_in.model_fields_set:
+                pos.magic_number = pos_in.magic_number
+            if "comment" in pos_in.model_fields_set:
+                pos.comment = pos_in.comment
             pos.observed_at = pos_in.observed_at
+            pos.is_open = True
         else:
             session.add(
                 Position(
@@ -220,17 +251,17 @@ async def heartbeat(
 
     # Mark closed positions
     for ext_id, pos in existing_map.items():
-        if ext_id not in incoming_ids:
+        if ext_id not in incoming_ids and pos.is_open:
             pos.is_open = False
             pos.observed_at = now
 
     risk_profile = await session.scalar(
         select(RiskProfile).where(RiskProfile.device_id == device.id)
     )
-    auto_execute = risk_profile.auto_execute if risk_profile else False
 
     # Check kill-switch flag in Redis
     kill_switch_active = bool(await redis.get(f"kill_switch:{device.user_id}"))
+    auto_execute = bool(risk_profile and risk_profile.auto_execute and not kill_switch_active)
 
     await session.commit()
 
@@ -264,7 +295,7 @@ async def heartbeat(
 async def poll_signals(
     current_device: CurrentDeviceDep,
     session: SessionDep,
-    since: Annotated[str | None, Query()] = None,
+    redis: RedisDep,
 ) -> list[SignalDelivery]:
     device = current_device.device
     now = datetime.now(UTC)
@@ -278,6 +309,7 @@ async def poll_signals(
                 Signal.expires_at > now,
             )
             .order_by(Signal.created_at.asc())
+            .with_for_update()
         )
     )
 
@@ -285,7 +317,8 @@ async def poll_signals(
     risk_profile = await session.scalar(
         select(RiskProfile).where(RiskProfile.device_id == device.id)
     )
-    auto_execute = risk_profile.auto_execute if risk_profile else False
+    kill_switch_active = bool(await redis.get(f"kill_switch:{device.user_id}"))
+    auto_execute = bool(risk_profile and risk_profile.auto_execute and not kill_switch_active)
     if risk_profile and risk_profile.allowed_symbols:
         allowed_set = {s.upper() for s in risk_profile.allowed_symbols}
         signals = [s for s in signals if s.symbol.upper() in allowed_set]
@@ -330,7 +363,11 @@ async def poll_signals(
 @router.post(
     "/signals/{signal_id}/ack",
     response_model=SignalAckResponse,
-    responses={401: {"model": ErrorResponse}},
+    responses={
+        401: {"model": ErrorResponse},
+        404: {"model": ErrorResponse},
+        409: {"model": ErrorResponse},
+    },
 )
 async def ack_signal(
     signal_id: UUID,
@@ -341,30 +378,69 @@ async def ack_signal(
 ) -> SignalAckResponse:
     device = current_device.device
     signal = await session.scalar(
-        select(Signal).where(Signal.id == signal_id, Signal.device_id == device.id)
+        select(Signal)
+        .where(Signal.id == signal_id, Signal.device_id == device.id)
+        .with_for_update()
     )
     if signal is None:
         raise APIError("signal_not_found", "Signal not found for this device", status.HTTP_404_NOT_FOUND)
 
-    prev_state = signal.state
-    new_state = payload.event.value
-
-    signal.state = new_state
-    session.add(
-        SignalEvent(
-            signal_id=signal.id,
-            device_id=device.id,
-            from_state=prev_state,
-            to_state=new_state,
-            source="EA",
-            reason_code=payload.reason_code,
-            reason=payload.reason,
-            execution_price=payload.execution_price,
-            execution_volume=payload.execution_volume,
-            occurred_at=payload.occurred_at,
-        )
+    current_state = SignalState(signal.state)
+    requested_state = SignalState(payload.event.value)
+    response_state = current_state
+    idempotent_ack = (
+        requested_state == current_state
+        or (current_state == SignalState.EXECUTED and requested_state == SignalState.ACKED)
     )
-    await session.commit()
+
+    if not idempotent_ack:
+        if current_state == SignalState.DELIVERED and requested_state in {
+            SignalState.EXECUTED,
+            SignalState.REJECTED,
+        }:
+            session.add(
+                SignalEvent(
+                    signal_id=signal.id,
+                    device_id=device.id,
+                    from_state=SignalState.DELIVERED.value,
+                    to_state=SignalState.ACKED.value,
+                    source="SERVER",
+                    reason="Inferred from the EA's final outcome",
+                    occurred_at=payload.occurred_at,
+                )
+            )
+            signal.state = SignalState.ACKED.value
+            current_state = SignalState.ACKED
+
+        allowed_transitions = {
+            SignalState.DELIVERED: {SignalState.ACKED},
+            SignalState.ACKED: {SignalState.EXECUTED, SignalState.REJECTED},
+        }
+        if requested_state not in allowed_transitions.get(current_state, set()):
+            raise APIError(
+                "invalid_signal_transition",
+                f"Signal cannot transition from {current_state.value} to {requested_state.value}",
+                status.HTTP_409_CONFLICT,
+                {"from_state": current_state.value, "to_state": requested_state.value},
+            )
+
+        signal.state = requested_state.value
+        session.add(
+            SignalEvent(
+                signal_id=signal.id,
+                device_id=device.id,
+                from_state=current_state.value,
+                to_state=requested_state.value,
+                source="EA",
+                reason_code=payload.reason_code,
+                reason=payload.reason,
+                execution_price=payload.execution_price,
+                execution_volume=payload.execution_volume,
+                occurred_at=payload.occurred_at,
+            )
+        )
+        response_state = requested_state
+        await session.commit()
 
     await publish_user_event(
         redis,
@@ -373,18 +449,22 @@ async def ack_signal(
         {
             "signal_id": str(signal.id),
             "device_id": str(device.id),
-            "state": new_state,
+            "state": response_state.value,
             "reason_code": payload.reason_code,
         },
     )
 
-    return SignalAckResponse(signal_id=signal.id, state=SignalState(new_state), accepted=True)
+    return SignalAckResponse(signal_id=signal.id, state=response_state, accepted=True)
 
 
 @router.post(
     "/trade-reports",
     status_code=status.HTTP_201_CREATED,
-    responses={401: {"model": ErrorResponse}},
+    responses={
+        401: {"model": ErrorResponse},
+        404: {"model": ErrorResponse},
+        409: {"model": ErrorResponse},
+    },
 )
 async def create_trade_report(
     payload: TradeReportInput,
@@ -394,6 +474,27 @@ async def create_trade_report(
 ) -> dict[str, str | bool]:
     device = current_device.device
 
+    if payload.signal_id is not None:
+        signal = await session.scalar(
+            select(Signal).where(
+                Signal.id == payload.signal_id,
+                Signal.device_id == device.id,
+                Signal.user_id == device.user_id,
+            )
+        )
+        if signal is None:
+            raise APIError(
+                "signal_not_found",
+                "Signal not found for this device",
+                status.HTTP_404_NOT_FOUND,
+            )
+        if signal.symbol.upper() != payload.symbol.upper() or signal.action != payload.side.value:
+            raise APIError(
+                "trade_report_signal_mismatch",
+                "Trade report symbol or side does not match its signal",
+                status.HTTP_409_CONFLICT,
+            )
+
     existing = await session.scalar(
         select(TradeReport).where(
             TradeReport.device_id == device.id,
@@ -401,6 +502,14 @@ async def create_trade_report(
         )
     )
     if existing is not None:
+        if payload.signal_id is not None and existing.signal_id not in {None, payload.signal_id}:
+            raise APIError(
+                "trade_report_conflict",
+                "Trade ticket is already associated with a different signal",
+                status.HTTP_409_CONFLICT,
+            )
+        if existing.signal_id is None and payload.signal_id is not None:
+            existing.signal_id = payload.signal_id
         if payload.exit_price is not None:
             existing.exit_price = payload.exit_price
         if payload.profit is not None:

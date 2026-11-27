@@ -79,7 +79,7 @@ Status key: ✅ = all evidence present · ⬜ = evidence incomplete · 🔴 = no
 | INT-05 | Replay an identical signed request | `test_INT_05_nonce_replay` | PASSED ✅ |
 | INT-06 | Timestamp 31 s old | `test_INT_06_clock_skew` | PASSED ✅ |
 | INT-07 | Heartbeat from a revoked device | `test_INT_07_revoked_device_heartbeat` | PASSED ✅ |
-| INT-08 | Illegal transition EXECUTED → DELIVERED | `test_INT_08_illegal_state_transition` | PASSED ✅ |
+| INT-08 | Illegal transition EXECUTED → REJECTED | `test_INT_08_illegal_state_transition` | PASSED ✅ |
 | INT-09 | Signal past its expiry | `test_INT_09_expired_signal_not_returned` | PASSED ✅ |
 | INT-10 | Duplicate trade report | `test_INT_10_duplicate_trade_report` | PASSED ✅ |
 | INT-11 | Kill switch on | `test_INT_11_kill_switch_reflected_in_heartbeat` | PASSED ✅ |

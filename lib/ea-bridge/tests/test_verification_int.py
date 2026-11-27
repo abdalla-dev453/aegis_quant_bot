@@ -16,16 +16,21 @@ from uuid import UUID, uuid4
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.contracts import SignalAction, SignalEventType, SignalState
 from app.main import app
 from app.models import (
+    AccountSnapshot,
     Base,
     Device,
     PairingCode,
+    Position,
+    RiskProfile,
     Signal,
     SignalEvent,
+    TradeReport,
     User,
     UserSession,
 )
@@ -423,12 +428,12 @@ async def test_INT_07_revoked_device_heartbeat(env):
 
 
 # ---------------------------------------------------------------------------
-# INT-08 – Illegal transition EXECUTED → DELIVERED refused (DB guard)
+# INT-08 – Illegal transition EXECUTED → REJECTED refused (API guard)
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
 async def test_INT_08_illegal_state_transition(env):
-    """INT-08: Signal state must not regress from EXECUTED to DELIVERED."""
+    """INT-08: A terminal signal state cannot transition to a different outcome."""
     test_app, sf, _ = env
     user, _ = await _create_user(sf, email="int08@example.com")
     code = await _create_pairing_code(sf, user.id, code="AQ-INT0801")
@@ -473,9 +478,9 @@ async def test_INT_08_illegal_state_transition(env):
             )
             await session.commit()
 
-        # Attempt backward ACK
+        # Attempt a terminal-state regression using a valid client event.
         ack_payload = {
-            "event": "DELIVERED",
+            "event": "REJECTED",
             "occurred_at": datetime.now(UTC).isoformat(),
         }
         raw_ack = client.build_request(
@@ -486,7 +491,7 @@ async def test_INT_08_illegal_state_transition(env):
         ack_sig = sign_ea_request(
             device_token, "POST", f"/ea/v1/signals/{signal_id}/ack", ts, nonce, raw_ack
         )
-        await client.post(
+        response = await client.post(
             f"/ea/v1/signals/{signal_id}/ack",
             content=raw_ack,
             headers={
@@ -497,16 +502,97 @@ async def test_INT_08_illegal_state_transition(env):
                 "X-EA-Signature": ack_sig,
             },
         )
+        assert response.status_code == 409, response.text
+        assert response.json()["code"] == "invalid_signal_transition"
 
-    # The critical assertion: DB state must NOT have regressed to DELIVERED
     from sqlalchemy import select as sa_select
 
     async with sf() as session:
         refreshed = (await session.scalars(sa_select(Signal).where(Signal.id == signal_id))).first()
     assert refreshed is not None
-    assert refreshed.state != SignalState.DELIVERED.value, (
-        "Signal state regressed from EXECUTED to DELIVERED — state machine guard is missing"
-    )
+    assert refreshed.state == SignalState.EXECUTED.value
+
+
+@pytest.mark.asyncio
+async def test_ea_direct_terminal_ack_records_implicit_ack(env):
+    """A final EA result implies receipt and is recorded through ACKED."""
+    test_app, sf, _ = env
+    user, _ = await _create_user(sf, email="ea-final-ack@example.com")
+    code = await _create_pairing_code(sf, user.id, code="AQ-FINALACK1")
+
+    async with AsyncClient(transport=ASGITransport(app=test_app), base_url="http://test") as client:
+        device_id, device_token = await _pair_device(client, code)
+        signal_id = uuid4()
+        async with sf() as session:
+            session.add(
+                Signal(
+                    id=signal_id,
+                    user_id=user.id,
+                    device_id=UUID(device_id),
+                    symbol="EURUSD",
+                    action="BUY",
+                    reference_price=Decimal("1.08500"),
+                    point_size=Decimal("0.00001"),
+                    max_deviation_points=20,
+                    volume=Decimal("0.01"),
+                    stop_loss=Decimal("1.08200"),
+                    take_profit=Decimal("1.09000"),
+                    confidence=0.75,
+                    rationale={"summary": "test", "factors": []},
+                    model_version="test-v1",
+                    state=SignalState.DELIVERED.value,
+                    expires_at=datetime.now(UTC) + timedelta(minutes=5),
+                )
+            )
+            session.add(
+                SignalEvent(
+                    signal_id=signal_id,
+                    device_id=UUID(device_id),
+                    from_state=SignalState.CREATED.value,
+                    to_state=SignalState.DELIVERED.value,
+                    source="SERVER",
+                    occurred_at=datetime.now(UTC),
+                )
+            )
+            await session.commit()
+
+        path = f"/ea/v1/signals/{signal_id}/ack"
+        body = client.build_request(
+            "POST",
+            path,
+            json={"event": "EXECUTED", "occurred_at": datetime.now(UTC).isoformat()},
+        ).content
+        timestamp = str(int(time.time()))
+        nonce = "nonce-final-ack-" + str(uuid4())
+        response = await client.post(
+            path,
+            content=body,
+            headers={
+                "Content-Type": "application/json",
+                "X-EA-Device-Token": device_token,
+                "X-EA-Timestamp": timestamp,
+                "X-EA-Nonce": nonce,
+                "X-EA-Signature": sign_ea_request(
+                    device_token, "POST", path, timestamp, nonce, body
+                ),
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["state"] == SignalState.EXECUTED.value
+    async with sf() as session:
+        states = list(
+            await session.scalars(
+                select(SignalEvent.to_state)
+                .where(SignalEvent.signal_id == signal_id)
+                .order_by(SignalEvent.created_at.asc())
+            )
+        )
+    assert states == [
+        SignalState.DELIVERED.value,
+        SignalState.ACKED.value,
+        SignalState.EXECUTED.value,
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -843,3 +929,278 @@ async def test_INT_14_user_isolation(env):
         returned_ids = [s["id"] for s in signals_resp.json()]
         cross_signals = [sid for sid in returned_ids if sid in b_signal_ids]
         assert len(cross_signals) == 0, f"User A received user B's signals: {cross_signals}"
+
+
+@pytest.mark.asyncio
+async def test_ea_heartbeat_updates_partial_close_and_rejects_incomplete_positions(env):
+    test_app, sf, _ = env
+    user, _ = await _create_user(sf, email="ea-heartbeat-position@example.com")
+    code = await _create_pairing_code(sf, user.id, code="AQ-HBPOSITION1")
+
+    async with AsyncClient(transport=ASGITransport(app=test_app), base_url="http://test") as client:
+        device_id, device_token = await _pair_device(client, code)
+
+        async def send_heartbeat(payload: dict) -> tuple[int, dict]:
+            path = "/ea/v1/heartbeat"
+            body = client.build_request("POST", path, json=payload).content
+            timestamp = str(int(time.time()))
+            nonce = "nonce-hb-" + str(uuid4())
+            response = await client.post(
+                path,
+                content=body,
+                headers={
+                    "Content-Type": "application/json",
+                    "X-EA-Device-Token": device_token,
+                    "X-EA-Timestamp": timestamp,
+                    "X-EA-Nonce": nonce,
+                    "X-EA-Signature": sign_ea_request(
+                        device_token, "POST", path, timestamp, nonce, body
+                    ),
+                },
+            )
+            return response.status_code, response.json()
+
+        observed_at = datetime.now(UTC).isoformat()
+        position = {
+            "external_position_id": "POSITION-1",
+            "symbol": "EURUSD",
+            "side": "BUY",
+            "volume": "0.10",
+            "entry_price": "1.08500",
+            "current_price": "1.08550",
+            "stop_loss": "1.08200",
+            "take_profit": "1.09000",
+            "unrealized_pnl": "5.00",
+            "swap": "0.00",
+            "magic_number": 42,
+            "comment": "initial",
+            "observed_at": observed_at,
+        }
+        snapshot = _hb_body()
+        snapshot["snapshot"]["open_positions_count"] = 1
+        snapshot["positions"] = [position]
+        status_code, result = await send_heartbeat(snapshot)
+        assert status_code == 200, result
+
+        updated_position = {
+            **position,
+            "volume": "0.04",
+            "entry_price": "1.08600",
+            "current_price": "1.08650",
+            "unrealized_pnl": "2.00",
+            "observed_at": datetime.now(UTC).isoformat(),
+        }
+        updated_position.pop("magic_number")
+        updated_position.pop("comment")
+        updated_snapshot = _hb_body()
+        updated_snapshot["snapshot"]["open_positions_count"] = 1
+        updated_snapshot["positions"] = [updated_position]
+        status_code, result = await send_heartbeat(updated_snapshot)
+        assert status_code == 200, result
+
+        incomplete_snapshot = _hb_body()
+        incomplete_snapshot["snapshot"]["open_positions_count"] = 1
+        status_code, result = await send_heartbeat(incomplete_snapshot)
+        assert status_code == 422
+        assert result["code"] == "position_snapshot_mismatch"
+
+        duplicate_snapshot = _hb_body()
+        duplicate_snapshot["snapshot"]["open_positions_count"] = 2
+        duplicate_snapshot["positions"] = [updated_position, updated_position]
+        status_code, result = await send_heartbeat(duplicate_snapshot)
+        assert status_code == 422
+        assert result["code"] == "duplicate_position_id"
+
+    async with sf() as session:
+        position_row = await session.scalar(
+            select(Position).where(
+                Position.device_id == UUID(device_id),
+                Position.external_position_id == "POSITION-1",
+            )
+        )
+        snapshots = list(
+            await session.scalars(
+                select(AccountSnapshot).where(AccountSnapshot.device_id == UUID(device_id))
+            )
+        )
+
+    assert position_row is not None
+    assert position_row.volume == Decimal("0.04")
+    assert position_row.entry_price == Decimal("1.08600")
+    assert position_row.current_price == Decimal("1.08650")
+    assert position_row.magic_number == 42
+    assert position_row.comment == "initial"
+    assert position_row.is_open is True
+    assert len(snapshots) == 2
+
+
+@pytest.mark.asyncio
+async def test_ea_signal_poll_disables_auto_execute_during_kill_switch(env):
+    test_app, sf, fake_redis = env
+    user, _ = await _create_user(sf, email="ea-kill-switch-poll@example.com")
+    code = await _create_pairing_code(sf, user.id, code="AQ-KILLPOLL01")
+
+    async with AsyncClient(transport=ASGITransport(app=test_app), base_url="http://test") as client:
+        device_id, device_token = await _pair_device(client, code)
+        async with sf() as session:
+            profile = await session.scalar(
+                select(RiskProfile).where(RiskProfile.device_id == UUID(device_id))
+            )
+            assert profile is not None
+            profile.auto_execute = True
+            session.add(
+                Signal(
+                    id=uuid4(),
+                    user_id=user.id,
+                    device_id=UUID(device_id),
+                    symbol="EURUSD",
+                    action="BUY",
+                    reference_price=Decimal("1.08500"),
+                    point_size=Decimal("0.00001"),
+                    max_deviation_points=20,
+                    volume=Decimal("0.01"),
+                    stop_loss=Decimal("1.08200"),
+                    take_profit=Decimal("1.09000"),
+                    confidence=0.75,
+                    rationale={"summary": "test", "factors": []},
+                    model_version="test-v1",
+                    state=SignalState.CREATED.value,
+                    expires_at=datetime.now(UTC) + timedelta(minutes=5),
+                )
+            )
+            await session.commit()
+
+        fake_redis._data[f"kill_switch:{user.id}"] = "1"
+        path = "/ea/v1/signals"
+        body = b""
+        timestamp = str(int(time.time()))
+        nonce = "nonce-kill-poll-" + str(uuid4())
+        response = await client.get(
+            path,
+            headers={
+                "X-EA-Device-Token": device_token,
+                "X-EA-Timestamp": timestamp,
+                "X-EA-Nonce": nonce,
+                "X-EA-Signature": sign_ea_request(
+                    device_token, "GET", path, timestamp, nonce, body
+                ),
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    assert len(response.json()) == 1
+    assert response.json()[0]["auto_execute"] is False
+
+
+@pytest.mark.asyncio
+async def test_ea_trade_report_cannot_reference_another_device_signal(env):
+    test_app, sf, _ = env
+    user, _ = await _create_user(sf, email="ea-report-signal-owner@example.com")
+    code_a = await _create_pairing_code(sf, user.id, code="AQ-REPORTA001")
+    code_b = await _create_pairing_code(sf, user.id, code="AQ-REPORTB001")
+
+    async with AsyncClient(transport=ASGITransport(app=test_app), base_url="http://test") as client:
+        device_a, token_a = await _pair_device(client, code_a)
+        device_b, _ = await _pair_device(client, code_b)
+        signal_id = uuid4()
+        owned_signal_id = uuid4()
+        async with sf() as session:
+            session.add(
+                Signal(
+                    id=signal_id,
+                    user_id=user.id,
+                    device_id=UUID(device_b),
+                    symbol="EURUSD",
+                    action="BUY",
+                    reference_price=Decimal("1.08500"),
+                    point_size=Decimal("0.00001"),
+                    max_deviation_points=20,
+                    volume=Decimal("0.01"),
+                    stop_loss=Decimal("1.08200"),
+                    take_profit=Decimal("1.09000"),
+                    confidence=0.75,
+                    rationale={"summary": "test", "factors": []},
+                    model_version="test-v1",
+                    state=SignalState.CREATED.value,
+                    expires_at=datetime.now(UTC) + timedelta(minutes=5),
+                )
+            )
+            session.add(
+                Signal(
+                    id=owned_signal_id,
+                    user_id=user.id,
+                    device_id=UUID(device_a),
+                    symbol="EURUSD",
+                    action="SELL",
+                    reference_price=Decimal("1.08500"),
+                    point_size=Decimal("0.00001"),
+                    max_deviation_points=20,
+                    volume=Decimal("0.01"),
+                    stop_loss=Decimal("1.09000"),
+                    take_profit=Decimal("1.08200"),
+                    confidence=0.75,
+                    rationale={"summary": "test", "factors": []},
+                    model_version="test-v1",
+                    state=SignalState.CREATED.value,
+                    expires_at=datetime.now(UTC) + timedelta(minutes=5),
+                )
+            )
+            await session.commit()
+
+        path = "/ea/v1/trade-reports"
+        report_payload = {
+            "signal_id": str(signal_id),
+            "ticket": "REPORT-FOREIGN-SIGNAL",
+            "symbol": "EURUSD",
+            "side": "BUY",
+            "volume": "0.01",
+            "execution_price": "1.08500",
+            "opened_at": datetime.now(UTC).isoformat(),
+        }
+        body = client.build_request("POST", path, json=report_payload).content
+        timestamp = str(int(time.time()))
+        nonce = "nonce-report-" + str(uuid4())
+        response = await client.post(
+            path,
+            content=body,
+            headers={
+                "Content-Type": "application/json",
+                "X-EA-Device-Token": token_a,
+                "X-EA-Timestamp": timestamp,
+                "X-EA-Nonce": nonce,
+                "X-EA-Signature": sign_ea_request(
+                    token_a, "POST", path, timestamp, nonce, body
+                ),
+            },
+        )
+        mismatch_payload = {
+            **report_payload,
+            "signal_id": str(owned_signal_id),
+            "ticket": "REPORT-SIGNAL-MISMATCH",
+        }
+        mismatch_body = client.build_request(
+            "POST", path, json=mismatch_payload
+        ).content
+        mismatch_timestamp = str(int(time.time()))
+        mismatch_nonce = "nonce-report-mismatch-" + str(uuid4())
+        mismatch_response = await client.post(
+            path,
+            content=mismatch_body,
+            headers={
+                "Content-Type": "application/json",
+                "X-EA-Device-Token": token_a,
+                "X-EA-Timestamp": mismatch_timestamp,
+                "X-EA-Nonce": mismatch_nonce,
+                "X-EA-Signature": sign_ea_request(
+                    token_a, "POST", path, mismatch_timestamp, mismatch_nonce, mismatch_body
+                ),
+            },
+        )
+
+    assert response.status_code == 404, response.text
+    assert response.json()["code"] == "signal_not_found"
+    assert mismatch_response.status_code == 409, mismatch_response.text
+    assert mismatch_response.json()["code"] == "trade_report_signal_mismatch"
+    async with sf() as session:
+        reports = list(await session.scalars(select(TradeReport)))
+    assert reports == []
