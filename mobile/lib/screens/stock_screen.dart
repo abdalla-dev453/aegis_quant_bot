@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'dart:math';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:dio/dio.dart';
@@ -97,7 +97,9 @@ class _StockScreenState extends ConsumerState<StockScreen>
       try {
         await currentUser();
       } catch (error) {
-        if (mounted) _msg('Could not refresh account identity: ${apiError(error)}');
+        if (mounted) {
+          _msg('Could not refresh account identity: ${apiError(error)}');
+        }
       }
       await _saveStockSnapshot();
       showingCache = false;
@@ -168,17 +170,19 @@ class _StockScreenState extends ConsumerState<StockScreen>
         await _saveStockSnapshot();
       }
       if (mounted) {
-        setState(() => queuedOperations = [...queuedOperations, {
-          'id': id,
-          'kind': kind,
-          'payload': payload,
-          'status': 'pending',
-        }]);
+        setState(
+          () => queuedOperations = [
+            ...queuedOperations,
+            {'id': id, 'kind': kind, 'payload': payload, 'status': 'pending'},
+          ],
+        );
         _msg('Saved on this device. It will sync when the connection returns.');
       }
       return true;
     } catch (error) {
-      if (mounted) _msg('Could not save the stock update offline: ${apiError(error)}');
+      if (mounted) {
+        _msg('Could not save the stock update offline: ${apiError(error)}');
+      }
       return false;
     }
   }
@@ -194,10 +198,14 @@ class _StockScreenState extends ConsumerState<StockScreen>
     final intakeFactors = <String, double>{baseUnit: 1};
     if (intake) {
       try {
-        final response = await dio.get('/unit-conversions', queryParameters: {'productId': p['id']});
+        final response = await dio.get(
+          '/unit-conversions',
+          queryParameters: {'productId': p['id']},
+        );
         for (final value in response.data as List) {
           final row = value as Map;
-          if (row['productId'] == null || row['productId']?.toString() == p['id'].toString()) {
+          if (row['productId'] == null ||
+              row['productId']?.toString() == p['id'].toString()) {
             final multiplier = numberValue(row['multiplier']).toDouble();
             if (row['toUnit'] == baseUnit && multiplier > 0) {
               final unit = row['fromUnit'].toString();
@@ -227,190 +235,209 @@ class _StockScreenState extends ConsumerState<StockScreen>
     ).join();
     final ok = await showDialog<bool>(
       context: context,
-      builder: (context) => StatefulBuilder(builder: (context, setDialogState) => AlertDialog(
-        title: Text(intake ? 'Receive stock' : 'Adjust stock'),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(p['name'] ?? ''),
-              if (intake && intakeUnits.length > 1)
-                DropdownButtonFormField<String>(
-                  initialValue: selectedUnit,
-                  decoration: const InputDecoration(labelText: 'Receiving unit'),
-                  items: intakeUnits.map((unit) => DropdownMenuItem(value: unit, child: Text(unit))).toList(),
-                  onChanged: (value) { if (value != null) setDialogState(() => selectedUnit = value); },
-                ),
-              TextField(
-                controller: qty,
-                keyboardType: TextInputType.numberWithOptions(
-                  decimal: true,
-                  signed: !intake,
-                ),
-                decoration: InputDecoration(
-                  labelText: intake
-                      ? 'Quantity received'
-                      : 'Quantity change (use minus to remove)',
-                ),
-              ),
-              if (intake)
+      builder: (context) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: Text(intake ? 'Receive stock' : 'Adjust stock'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(p['name'] ?? ''),
+                if (intake && intakeUnits.length > 1)
+                  DropdownButtonFormField<String>(
+                    initialValue: selectedUnit,
+                    decoration: const InputDecoration(
+                      labelText: 'Receiving unit',
+                    ),
+                    items: intakeUnits
+                        .map(
+                          (unit) =>
+                              DropdownMenuItem(value: unit, child: Text(unit)),
+                        )
+                        .toList(),
+                    onChanged: (value) {
+                      if (value != null) {
+                        setDialogState(() => selectedUnit = value);
+                      }
+                    },
+                  ),
                 TextField(
-                  controller: cost,
-                  keyboardType: TextInputType.number,
-                  decoration: InputDecoration(labelText: 'Cost per $selectedUnit'),
-                ),
-              if (intake) ...[
-                TextField(
-                  controller: supplier,
-                  decoration: const InputDecoration(
-                    labelText: 'Supplier (optional)',
+                  controller: qty,
+                  keyboardType: TextInputType.numberWithOptions(
+                    decimal: true,
+                    signed: !intake,
+                  ),
+                  decoration: InputDecoration(
+                    labelText: intake
+                        ? 'Quantity received'
+                        : 'Quantity change (use minus to remove)',
                   ),
                 ),
-                TextField(
-                  controller: reference,
-                  decoration: const InputDecoration(
-                    labelText: 'Reference (optional)',
-                  ),
-                ),
-                TextField(
-                  controller: notes,
-                  decoration: const InputDecoration(
-                    labelText: 'Notes (optional)',
-                  ),
-                ),
-              ],
-              if (!intake) ...[
-                TextField(
-                  controller: reason,
-                  decoration: const InputDecoration(
-                    labelText: 'Reason (e.g. DAMAGE)',
-                  ),
-                ),
-                TextField(
-                  controller: notes,
-                  decoration: const InputDecoration(labelText: 'Notes'),
-                ),
-              ],
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () async {
-              final amount = double.tryParse(qty.text),
-                  unitCost = double.tryParse(cost.text);
-              if (amount == null ||
-                  (intake ? amount <= 0 : amount == 0) ||
-                  amount * 1000 != (amount * 1000).roundToDouble() ||
-                  (intake &&
-                      (unitCost == null ||
-                          unitCost < 0 ||
-                          unitCost * 100 !=
-                              (unitCost * 100).roundToDouble()))) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(
-                    content: Text(
-                      'Enter a valid quantity (up to 3 decimals) and cost (up to 2 decimals).',
+                if (intake)
+                  TextField(
+                    controller: cost,
+                    keyboardType: TextInputType.number,
+                    decoration: InputDecoration(
+                      labelText: 'Cost per $selectedUnit',
                     ),
                   ),
-                );
-                return;
-              }
-              try {
-                if (intake) {
-                  final payload = <String, dynamic>{
-                    'productId': p['id'],
-                    'quantity': amount,
-                    'unitCost': unitCost,
-                    'unit': selectedUnit,
-                    'supplier': supplier.text.trim().isEmpty
-                        ? null
-                        : supplier.text.trim(),
-                    'reference': reference.text.trim().isEmpty
-                        ? null
-                        : reference.text.trim(),
-                    'notes': notes.text.trim().isEmpty
-                        ? null
-                        : notes.text.trim(),
-                  };
-                  await dio.post(
-                    '/stock/intake',
-                    data: payload,
-                    options: Options(headers: {'Idempotency-Key': requestKey}),
+                if (intake) ...[
+                  TextField(
+                    controller: supplier,
+                    decoration: const InputDecoration(
+                      labelText: 'Supplier (optional)',
+                    ),
+                  ),
+                  TextField(
+                    controller: reference,
+                    decoration: const InputDecoration(
+                      labelText: 'Reference (optional)',
+                    ),
+                  ),
+                  TextField(
+                    controller: notes,
+                    decoration: const InputDecoration(
+                      labelText: 'Notes (optional)',
+                    ),
+                  ),
+                ],
+                if (!intake) ...[
+                  TextField(
+                    controller: reason,
+                    decoration: const InputDecoration(
+                      labelText: 'Reason (e.g. DAMAGE)',
+                    ),
+                  ),
+                  TextField(
+                    controller: notes,
+                    decoration: const InputDecoration(labelText: 'Notes'),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () async {
+                final amount = double.tryParse(qty.text),
+                    unitCost = double.tryParse(cost.text);
+                if (amount == null ||
+                    (intake ? amount <= 0 : amount == 0) ||
+                    amount * 1000 != (amount * 1000).roundToDouble() ||
+                    (intake &&
+                        (unitCost == null ||
+                            unitCost < 0 ||
+                            unitCost * 100 !=
+                                (unitCost * 100).roundToDouble()))) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(
+                      content: Text(
+                        'Enter a valid quantity (up to 3 decimals) and cost (up to 2 decimals).',
+                      ),
+                    ),
                   );
-                } else {
-                  final payload = <String, dynamic>{
-                    'productId': p['id'],
-                    'quantityChange': amount,
-                    'reason': reason.text.trim().isEmpty
-                        ? 'OTHER'
-                        : reason.text.trim(),
-                    'notes': notes.text.trim().isEmpty
-                        ? null
-                        : notes.text.trim(),
-                  };
-                  await dio.post(
-                    '/stock/adjustments',
-                    data: payload,
-                    options: Options(headers: {'Idempotency-Key': requestKey}),
-                  );
-                }
-                if (context.mounted) Navigator.pop(context, true);
-              } catch (e) {
-                if (e is DioException && e.response == null) {
-                  final queued = await _queueStockChange(
-                    id: requestKey,
-                    kind: intake ? 'intake' : 'adjustment',
-                    payload: {
-                      'productId': p['id'],
-                      if (intake) ...{
-                        'quantity': amount,
-                        'unitCost': unitCost,
-                        'unit': selectedUnit,
-                        'supplier': supplier.text.trim().isEmpty
-                            ? null
-                            : supplier.text.trim(),
-                        'reference': reference.text.trim().isEmpty
-                            ? null
-                            : reference.text.trim(),
-                        'notes': notes.text.trim().isEmpty
-                            ? null
-                            : notes.text.trim(),
-                      } else ...{
-                        'quantityChange': amount,
-                        'reason': reason.text.trim().isEmpty
-                            ? 'OTHER'
-                            : reason.text.trim(),
-                        'notes': notes.text.trim().isEmpty
-                            ? null
-                            : notes.text.trim(),
-                      },
-                    },
-                    product: p,
-                    quantityChangeInStockUnit: intake
-                        ? amount * (intakeFactors[selectedUnit] ?? 1)
-                        : amount,
-                  );
-                  if (queued && context.mounted) {
-                    Navigator.pop(context, true);
-                  }
                   return;
                 }
-                if (context.mounted) {
-                  ScaffoldMessenger.of(
-                    context,
-                  ).showSnackBar(SnackBar(content: Text(apiError(e))));
+                try {
+                  if (intake) {
+                    final payload = <String, dynamic>{
+                      'productId': p['id'],
+                      'quantity': amount,
+                      'unitCost': unitCost,
+                      'unit': selectedUnit,
+                      'supplier': supplier.text.trim().isEmpty
+                          ? null
+                          : supplier.text.trim(),
+                      'reference': reference.text.trim().isEmpty
+                          ? null
+                          : reference.text.trim(),
+                      'notes': notes.text.trim().isEmpty
+                          ? null
+                          : notes.text.trim(),
+                    };
+                    await dio.post(
+                      '/stock/intake',
+                      data: payload,
+                      options: Options(
+                        headers: {'Idempotency-Key': requestKey},
+                      ),
+                    );
+                  } else {
+                    final payload = <String, dynamic>{
+                      'productId': p['id'],
+                      'quantityChange': amount,
+                      'reason': reason.text.trim().isEmpty
+                          ? 'OTHER'
+                          : reason.text.trim(),
+                      'notes': notes.text.trim().isEmpty
+                          ? null
+                          : notes.text.trim(),
+                    };
+                    await dio.post(
+                      '/stock/adjustments',
+                      data: payload,
+                      options: Options(
+                        headers: {'Idempotency-Key': requestKey},
+                      ),
+                    );
+                  }
+                  if (context.mounted) Navigator.pop(context, true);
+                } catch (e) {
+                  if (e is DioException && e.response == null) {
+                    final queued = await _queueStockChange(
+                      id: requestKey,
+                      kind: intake ? 'intake' : 'adjustment',
+                      payload: {
+                        'productId': p['id'],
+                        if (intake) ...{
+                          'quantity': amount,
+                          'unitCost': unitCost,
+                          'unit': selectedUnit,
+                          'supplier': supplier.text.trim().isEmpty
+                              ? null
+                              : supplier.text.trim(),
+                          'reference': reference.text.trim().isEmpty
+                              ? null
+                              : reference.text.trim(),
+                          'notes': notes.text.trim().isEmpty
+                              ? null
+                              : notes.text.trim(),
+                        } else ...{
+                          'quantityChange': amount,
+                          'reason': reason.text.trim().isEmpty
+                              ? 'OTHER'
+                              : reason.text.trim(),
+                          'notes': notes.text.trim().isEmpty
+                              ? null
+                              : notes.text.trim(),
+                        },
+                      },
+                      product: p,
+                      quantityChangeInStockUnit: intake
+                          ? amount * (intakeFactors[selectedUnit] ?? 1)
+                          : amount,
+                    );
+                    if (queued && context.mounted) {
+                      Navigator.pop(context, true);
+                    }
+                    return;
+                  }
+                  if (context.mounted) {
+                    ScaffoldMessenger.of(
+                      context,
+                    ).showSnackBar(SnackBar(content: Text(apiError(e))));
+                  }
                 }
-              }
-            },
-            child: Text(intake ? 'Receive' : 'Adjust'),
-          ),
-        ],
-      )),
+              },
+              child: Text(intake ? 'Receive' : 'Adjust'),
+            ),
+          ],
+        ),
+      ),
     );
     if (ok == true) {
       await load();
@@ -421,8 +448,7 @@ class _StockScreenState extends ConsumerState<StockScreen>
   @override
   Widget build(BuildContext context) => Column(
     children: [
-      if (showingCache || queuedOperations.isNotEmpty)
-        _offlineNotice(context),
+      if (showingCache || queuedOperations.isNotEmpty) _offlineNotice(context),
       Material(
         color: Colors.white,
         child: TabBar(
@@ -554,7 +580,9 @@ class _StockScreenState extends ConsumerState<StockScreen>
           ),
           if (pending > 0)
             IconButton(
-              tooltip: failed > 0 ? 'Retry failed changes' : 'Sync stock changes',
+              tooltip: failed > 0
+                  ? 'Retry failed changes'
+                  : 'Sync stock changes',
               visualDensity: VisualDensity.compact,
               onPressed: () async {
                 final connected = ref

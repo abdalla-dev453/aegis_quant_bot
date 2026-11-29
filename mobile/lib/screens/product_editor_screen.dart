@@ -1,5 +1,5 @@
 import 'package:file_picker/file_picker.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:dio/dio.dart';
 import 'package:go_router/go_router.dart';
@@ -13,7 +13,8 @@ class ProductEditorScreen extends ConsumerStatefulWidget {
   const ProductEditorScreen({super.key, required this.productId});
   final String productId;
   @override
-  ConsumerState<ProductEditorScreen> createState() => _ProductEditorScreenState();
+  ConsumerState<ProductEditorScreen> createState() =>
+      _ProductEditorScreenState();
 }
 
 class _ProductEditorScreenState extends ConsumerState<ProductEditorScreen> {
@@ -58,9 +59,13 @@ class _ProductEditorScreenState extends ConsumerState<ProductEditorScreen> {
       final results = await Future.wait([
         ref.read(productsRepositoryProvider).get(widget.productId),
         ref.read(productsRepositoryProvider).categories(),
-        dio.get('/products/${widget.productId}/images').then((r) => (r.data as List? ?? [])
-            .map((e) => Map<String, dynamic>.from(e as Map))
-            .toList()),
+        dio
+            .get('/products/${widget.productId}/images')
+            .then(
+              (r) => (r.data as List? ?? [])
+                  .map((e) => Map<String, dynamic>.from(e as Map))
+                  .toList(),
+            ),
       ]);
       final product = results[0] as Map<String, dynamic>;
       categories = results[1] as List<dynamic>;
@@ -130,13 +135,19 @@ class _ProductEditorScreenState extends ConsumerState<ProductEditorScreen> {
           ),
         ),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(c), child: const Text('Cancel')),
+          TextButton(
+            onPressed: () => Navigator.pop(c),
+            child: const Text('Cancel'),
+          ),
           FilledButton(
             onPressed: () => Navigator.pop(c, ''),
             child: const Text('Clear'),
           ),
           FilledButton(
-            onPressed: () => Navigator.pop(c, imageUrl.text.trim().isEmpty ? null : imageUrl.text.trim()),
+            onPressed: () => Navigator.pop(
+              c,
+              imageUrl.text.trim().isEmpty ? null : imageUrl.text.trim(),
+            ),
             child: const Text('Save'),
           ),
         ],
@@ -144,9 +155,9 @@ class _ProductEditorScreenState extends ConsumerState<ProductEditorScreen> {
     );
     if (value == null || !mounted) return;
     if (value.isNotEmpty && !value.startsWith('https://')) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Use a secure HTTPS URL')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('Use a secure HTTPS URL')));
       return;
     }
     try {
@@ -156,12 +167,16 @@ class _ProductEditorScreenState extends ConsumerState<ProductEditorScreen> {
       );
       setState(() => currentImageUrl = value.isEmpty ? null : value);
       imageUrl.text = value;
-      if (mounted) ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Main image updated')),
-      );
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('Main image updated')));
+      }
     } catch (error) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(apiError(error))));
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(apiError(error))));
       }
     }
   }
@@ -179,28 +194,34 @@ class _ProductEditorScreenState extends ConsumerState<ProductEditorScreen> {
         }),
       );
       await _load();
-      if (mounted) ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Photo uploaded')),
-      );
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('Photo uploaded')));
+      }
     } catch (error) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(apiError(error))));
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(apiError(error))));
       }
     }
   }
 
   Future<void> _removeImage(Map<String, dynamic> image) async {
     try {
-      await dio.delete(
-        '/products/${widget.productId}/images/${image['id']}',
-      );
+      await dio.delete('/products/${widget.productId}/images/${image['id']}');
       await _load();
-      if (mounted) ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Image removed')),
-      );
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('Image removed')));
+      }
     } catch (error) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(apiError(error))));
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(apiError(error))));
       }
     }
   }
@@ -215,7 +236,9 @@ class _ProductEditorScreenState extends ConsumerState<ProductEditorScreen> {
         children: [
           Text(
             'Edit product',
-            style: Theme.of(context).textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.w800),
+            style: Theme.of(
+              context,
+            ).textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.w800),
           ),
           const SizedBox(height: 12),
           // Main image preview + controls
@@ -227,7 +250,11 @@ class _ProductEditorScreenState extends ConsumerState<ProductEditorScreen> {
                 children: [
                   Text(
                     'Main product image',
-                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.w800, color: mutedOn(context)),
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w800,
+                      color: mutedOn(context),
+                    ),
                   ),
                   const SizedBox(height: 10),
                   SizedBox(
@@ -254,7 +281,11 @@ class _ProductEditorScreenState extends ConsumerState<ProductEditorScreen> {
                                     borderRadius: BorderRadius.circular(20),
                                   ),
                                   child: IconButton(
-                                    icon: const Icon(Icons.change_circle_outlined, color: Colors.white, size: 20),
+                                    icon: const Icon(
+                                      Icons.change_circle_outlined,
+                                      color: Colors.white,
+                                      size: 20,
+                                    ),
                                     onPressed: _setMainImageUrl,
                                     tooltip: 'Change main image',
                                   ),
@@ -272,7 +303,9 @@ class _ProductEditorScreenState extends ConsumerState<ProductEditorScreen> {
                         label: const Text('Set image URL'),
                         style: OutlinedButton.styleFrom(
                           minimumSize: const Size.fromHeight(36),
-                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(10),
+                          ),
                         ),
                       ),
                       const SizedBox(width: 10),
@@ -282,21 +315,30 @@ class _ProductEditorScreenState extends ConsumerState<ProductEditorScreen> {
                         label: const Text('Upload photo'),
                         style: OutlinedButton.styleFrom(
                           minimumSize: const Size.fromHeight(36),
-                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(10),
+                          ),
                         ),
                       ),
                     ],
                   ),
                   if (images.isNotEmpty) ...[
                     const SizedBox(height: 10),
-                    Text('Additional images', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: mutedOn(context))),
+                    Text(
+                      'Additional images',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: mutedOn(context),
+                      ),
+                    ),
                     const SizedBox(height: 6),
                     SizedBox(
                       height: 64,
                       child: ListView.separated(
                         scrollDirection: Axis.horizontal,
                         itemCount: images.length,
-                        separatorBuilder: (_, __) => const SizedBox(width: 8),
+                        separatorBuilder: (_, _) => const SizedBox(width: 8),
                         itemBuilder: (_, index) {
                           final image = images[index];
                           return Stack(
@@ -320,7 +362,11 @@ class _ProductEditorScreenState extends ConsumerState<ProductEditorScreen> {
                                       color: C.danger,
                                       shape: BoxShape.circle,
                                     ),
-                                    child: const Icon(Icons.close, color: Colors.white, size: 18),
+                                    child: const Icon(
+                                      Icons.close,
+                                      color: Colors.white,
+                                      size: 18,
+                                    ),
                                   ),
                                 ),
                               ),
@@ -338,7 +384,8 @@ class _ProductEditorScreenState extends ConsumerState<ProductEditorScreen> {
           TextFormField(
             controller: name,
             decoration: const InputDecoration(labelText: 'Product name'),
-            validator: (v) => v == null || v.trim().isEmpty ? 'Enter a product name' : null,
+            validator: (v) =>
+                v == null || v.trim().isEmpty ? 'Enter a product name' : null,
           ),
           const SizedBox(height: 12),
           TextFormField(
@@ -359,7 +406,8 @@ class _ProductEditorScreenState extends ConsumerState<ProductEditorScreen> {
           TextFormField(
             controller: unit,
             decoration: const InputDecoration(labelText: 'Unit'),
-            validator: (v) => v == null || v.trim().isEmpty ? 'Enter a unit' : null,
+            validator: (v) =>
+                v == null || v.trim().isEmpty ? 'Enter a unit' : null,
           ),
           const SizedBox(height: 12),
           DropdownButtonFormField<String?>(
@@ -438,15 +486,18 @@ class _Placeholder extends StatelessWidget {
   const _Placeholder();
   @override
   Widget build(BuildContext context) => Container(
-        color: C.border,
-        alignment: Alignment.center,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(Icons.inventory_2_outlined, color: mutedOn(context), size: 40),
-            const SizedBox(height: 6),
-            Text('No image', style: TextStyle(fontSize: 12, color: mutedOn(context))),
-          ],
+    color: C.border,
+    alignment: Alignment.center,
+    child: Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Icon(Icons.inventory_2_outlined, color: mutedOn(context), size: 40),
+        const SizedBox(height: 6),
+        Text(
+          'No image',
+          style: TextStyle(fontSize: 12, color: mutedOn(context)),
         ),
-      );
+      ],
+    ),
+  );
 }

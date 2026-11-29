@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../core/api.dart';
 import '../core/theme.dart';
@@ -120,7 +120,7 @@ class _ReceiptPreviewScreenState extends State<ReceiptPreviewScreen> {
                               'Product',
                         ),
                         subtitle: Text(
-                          '${row['quantity']} × ${kes(numberValue(row['unitPrice'] ?? row['sellingPrice']))}${numberValue(row['lineDiscount'] ?? row['discount']) > 0 ? ' · discount ${kes(numberValue(row['lineDiscount'] ?? row['discount']))}' : ''}',
+                          '${row['quantity']} × ${kes(numberValue(row['unitPrice'] ?? row['sellingPrice']))}${numberValue(row['listUnitPrice']) > 0 && numberValue(row['listUnitPrice']) != numberValue(row['unitPrice']) ? ' · regular ${kes(numberValue(row['listUnitPrice']))}' : ''}${row['priceOverrideReason'] == null ? '' : ' · ${row['priceOverrideReason']}'}${numberValue(row['lineDiscount'] ?? row['discount']) > 0 ? ' · discount ${kes(numberValue(row['lineDiscount'] ?? row['discount']))}' : ''}',
                         ),
                         trailing: Text(kes(numberValue(row['lineTotal']))),
                       ),
@@ -137,6 +137,10 @@ class _ReceiptPreviewScreenState extends State<ReceiptPreviewScreen> {
                         sale['discount'] ?? value.snapshot['discount'],
                       ),
                     ),
+                    if (value.snapshot['discountReason'] != null)
+                      Text(
+                        'Discount reason: ${value.snapshot['discountReason']}',
+                      ),
                     _line(
                       'Tax',
                       numberValue(sale['tax'] ?? value.snapshot['tax']),

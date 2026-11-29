@@ -18,6 +18,7 @@ test('API integration: tenant boundary, stock idempotency, sale, and M-Pesa flow
   process.env.JWT_ACCESS_SECRET = 'integration-test-access-secret-which-is-long-enough';
   process.env.JWT_REFRESH_SECRET = 'integration-test-refresh-secret-which-is-long-enough';
   process.env.MPESA_CALLBACK_SECRET = 'integration-test-mpesa-callback-secret';
+  process.env.DISCOUNT_REASON_THRESHOLD_PERCENT = '10';
 
   require('reflect-metadata');
   const { ValidationPipe } = require('@nestjs/common');
@@ -66,6 +67,8 @@ test('API integration: tenant boundary, stock idempotency, sale, and M-Pesa flow
         phone: `07${suffix.slice(-8)}`,
         email: `integration-${label}-${suffix}@example.test`,
         password: 'Integration123!',
+        acceptedTerms: true,
+        termsVersion: '1.0',
       },
     });
     assert.equal(result.status, 201);
@@ -86,6 +89,66 @@ test('API integration: tenant boundary, stock idempotency, sale, and M-Pesa flow
     });
     assert.equal(productA.status, 201);
     assert.equal(productB.status, 201);
+
+    const priceAuditProduct = await call('/products', {
+      method: 'POST', token: ownerA,
+      body: { name: 'Price Audit Item', sku: 'PRICE-AUDIT', unit: 'piece', buyingPrice: 40, sellingPrice: 100 },
+    });
+    assert.equal(priceAuditProduct.status, 201);
+    assert.equal((await call('/stock/intake', {
+      method: 'POST', token: ownerA, key: 'price-audit-intake',
+      body: { productId: priceAuditProduct.data.id, quantity: 5, unitCost: 40 },
+    })).status, 201);
+    const highDiscountBody = {
+      items: [{ productId: priceAuditProduct.data.id, quantity: 1 }],
+      method: 'CASH',
+      amountPaid: 80,
+      discount: 20,
+    };
+    assert.equal((await call('/sales', {
+      method: 'POST', token: ownerA, key: 'discount-reason-required',
+      body: highDiscountBody,
+    })).status, 400);
+    const highDiscountSale = await call('/sales', {
+      method: 'POST', token: ownerA, key: 'discount-reason-recorded',
+      body: { ...highDiscountBody, discountReason: 'Weekly promotion' },
+    });
+    assert.equal(highDiscountSale.status, 201, JSON.stringify(highDiscountSale));
+    assert.equal(highDiscountSale.data.discountReason, 'Weekly promotion');
+    assert.equal((await call('/sales/config', { token: ownerA })).data.discountReasonThresholdPercent, 10);
+    assert.equal((await call('/sales', {
+      method: 'POST', token: ownerA, key: 'price-override-reason-required',
+      body: {
+        items: [{ productId: priceAuditProduct.data.id, quantity: 1, unitPriceOverride: 75 }],
+        method: 'CASH',
+        amountPaid: 75,
+      },
+    })).status, 400);
+    const priceOverrideSale = await call('/sales', {
+      method: 'POST', token: ownerA, key: 'price-override-recorded',
+      body: {
+        items: [{
+          productId: priceAuditProduct.data.id,
+          quantity: 1,
+          unitPriceOverride: 75,
+          priceOverrideReason: 'Customer loyalty price',
+        }],
+        method: 'CASH',
+        amountPaid: 75,
+      },
+    });
+    assert.equal(priceOverrideSale.status, 201);
+    assert.equal(Number(priceOverrideSale.data.items[0].listUnitPrice), 100);
+    assert.equal(priceOverrideSale.data.items[0].priceOverrideReason, 'Customer loyalty price');
+    const priceAuditDb = app.get(PrismaService);
+    const priceAuditEvents = await priceAuditDb.auditLog.findMany({
+      where: {
+        businessId: ownerA ? highDiscountSale.data.businessId : undefined,
+        action: { in: ['sale.discount.applied', 'sale.item.price_overridden'] },
+      },
+    });
+    assert.ok(priceAuditEvents.some((entry) => entry.action === 'sale.discount.applied' && entry.meta.reason === 'Weekly promotion'));
+    assert.ok(priceAuditEvents.some((entry) => entry.action === 'sale.item.price_overridden' && entry.meta.reason === 'Customer loyalty price'));
 
     const countClientId = randomUUID();
     const countBody = { clientId: countClientId, notes: 'Offline stock count' };
@@ -382,6 +445,124 @@ test('API integration: tenant boundary, stock idempotency, sale, and M-Pesa flow
     });
     assert.equal(paymentReplay.status, 201);
     assert.equal(paymentReplay.data.replayed, true);
+
+    const originalFetch = global.fetch;
+    const originalMpesaConfig = Object.fromEntries(
+      ['MPESA_MODE', 'MPESA_ENVIRONMENT', 'MPESA_TRANSACTION_TYPE', 'MPESA_CONSUMER_KEY', 'MPESA_CONSUMER_SECRET', 'MPESA_SHORTCODE', 'MPESA_PASSKEY', 'MPESA_CALLBACK_URL']
+        .map((key) => [key, process.env[key]]),
+    );
+    process.env.MPESA_MODE = 'daraja';
+    process.env.MPESA_ENVIRONMENT = 'sandbox';
+    process.env.MPESA_TRANSACTION_TYPE = 'CustomerPayBillOnline';
+    process.env.MPESA_CONSUMER_KEY = 'test-consumer-key';
+    process.env.MPESA_CONSUMER_SECRET = 'test-consumer-secret';
+    process.env.MPESA_SHORTCODE = '174379';
+    process.env.MPESA_PASSKEY = 'test-passkey';
+    process.env.MPESA_CALLBACK_URL = 'https://callback.example.test';
+    let stkRequestNumber = 0;
+    global.fetch = async (url) => {
+      if (String(url).includes('/oauth/v1/generate')) {
+        return new Response(JSON.stringify({ access_token: 'test-access-token', expires_in: '3600' }), { status: 200 });
+      }
+      if (String(url).includes('/mpesa/stkpush/v1/processrequest')) {
+        stkRequestNumber++;
+        return new Response(JSON.stringify({
+          ResponseCode: '0',
+          CheckoutRequestID: `ws_CO_test_${stkRequestNumber}`,
+        }), { status: 200 });
+      }
+      throw new Error(`Unexpected mocked M-Pesa request: ${String(url)}`);
+    };
+    try {
+      const darajaSale = await call('/sales', {
+        method: 'POST', token: ownerA, key: 'daraja-stk-sale',
+        body: {
+          items: [{ productId: priceAuditProduct.data.id, quantity: 1 }],
+          method: 'MPESA',
+          amountPaid: 100,
+        },
+      });
+      assert.equal(darajaSale.status, 201);
+      assert.equal(darajaSale.data.status, 'payment_pending');
+      const darajaPayment = darajaSale.data.payments[0];
+      const stkResponse = await call(`/payments/mpesa/${darajaPayment.id}/stk-push`, {
+        method: 'POST', token: ownerA, body: { phone: '0712345678' },
+      });
+      assert.equal(stkResponse.status, 201);
+      assert.equal(stkResponse.data.status, 'PENDING');
+      assert.equal(stkResponse.data.checkoutRequestId, 'ws_CO_test_1');
+      const callbackToken = createHmac('sha256', process.env.MPESA_CALLBACK_SECRET)
+        .update('daraja-callback-url')
+        .digest('hex');
+      const darajaCallback = await call(`/payments/mpesa/daraja-callback?token=${callbackToken}`, {
+        method: 'POST',
+        body: {
+          Body: {
+            stkCallback: {
+              CheckoutRequestID: 'ws_CO_test_1',
+              ResultCode: 0,
+              CallbackMetadata: {
+                Item: [
+                  { Name: 'Amount', Value: 100 },
+                  { Name: 'MpesaReceiptNumber', Value: 'DAR1234567' },
+                ],
+              },
+            },
+          },
+        },
+      });
+      assert.equal(darajaCallback.status, 201);
+      assert.equal(darajaCallback.data.status, 'PAID');
+      const settledDarajaSale = await call(`/sales/${darajaSale.data.id}`, { token: ownerA });
+      assert.equal(settledDarajaSale.data.status, 'completed');
+      assert.equal(settledDarajaSale.data.payments[0].reference, 'DAR1234567');
+
+      const mismatchSale = await call('/sales', {
+        method: 'POST', token: ownerA, key: 'daraja-amount-mismatch',
+        body: {
+          items: [{ productId: priceAuditProduct.data.id, quantity: 1 }],
+          method: 'MPESA',
+          amountPaid: 100,
+        },
+      });
+      const mismatchPayment = mismatchSale.data.payments[0];
+      const mismatchStk = await call(`/payments/mpesa/${mismatchPayment.id}/stk-push`, {
+        method: 'POST', token: ownerA, body: { phone: '0712345678' },
+      });
+      assert.equal(mismatchStk.data.checkoutRequestId, 'ws_CO_test_2');
+      const mismatchCallback = await call(`/payments/mpesa/daraja-callback?token=${callbackToken}`, {
+        method: 'POST',
+        body: {
+          Body: {
+            stkCallback: {
+              CheckoutRequestID: 'ws_CO_test_2',
+              ResultCode: 0,
+              CallbackMetadata: {
+                Item: [
+                  { Name: 'Amount', Value: 90 },
+                  { Name: 'MpesaReceiptNumber', Value: 'DAR7654321' },
+                ],
+              },
+            },
+          },
+        },
+      });
+      assert.equal(mismatchCallback.data.status, 'FAILED');
+      const failedDarajaSale = await call(`/sales/${mismatchSale.data.id}`, { token: ownerA });
+      assert.equal(failedDarajaSale.data.status, 'unpaid');
+      const manualFallback = await call(`/payments/mpesa/${mismatchPayment.id}/manual-confirm`, {
+        method: 'POST', token: ownerA,
+        body: { receiptNumber: 'MANUAL123', amount: 100 },
+      });
+      assert.equal(manualFallback.status, 201);
+      assert.equal(manualFallback.data.status, 'PAID');
+    } finally {
+      global.fetch = originalFetch;
+      for (const [key, value] of Object.entries(originalMpesaConfig)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
 
     const returned = await call(`/sales/${manualMpesa.data.id}/returns`, {
       method: 'POST', token: ownerA, key: 'manual-mpesa-return',

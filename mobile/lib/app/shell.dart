@@ -1,7 +1,7 @@
 import 'dart:async';
 
 import 'package:connectivity_plus/connectivity_plus.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
@@ -304,7 +304,7 @@ class _StockPesaShellState extends ConsumerState<StockPesaShell> {
                   SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      'Offline · Saved products and your cart are available. Checkout needs internet; no sale is queued.',
+                      'Offline · Only cash sales can be saved on this device. Other payment types need internet.',
                       style: TextStyle(
                         fontSize: 12,
                         fontWeight: FontWeight.w600,
@@ -722,7 +722,7 @@ class _OfflineBanner extends StatelessWidget {
           const SizedBox(width: 8),
           Expanded(
             child: Text(
-              'Offline · Saved products and your cart are available. Checkout needs internet; no sale is queued.',
+              'Offline · Only cash sales can be saved on this device. Other payment types need internet.',
               style: TextStyle(
                 fontSize: 12,
                 fontWeight: FontWeight.w600,

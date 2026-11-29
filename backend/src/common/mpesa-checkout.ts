@@ -3,7 +3,7 @@ export type MpesaCheckoutPlan = {
   pending: boolean;
   paymentAmountCents: number;
   salePaidCents: number;
-  error?: "receipt_amount_required" | "amount_exceeds_total" | "mock_disabled" | "mock_requires_full_amount";
+  error?: "receipt_amount_required" | "amount_exceeds_total" | "mock_disabled" | "mock_requires_full_amount" | "stk_requires_full_amount" | "stk_requires_whole_shilling_total";
 };
 
 /** Resolves manual receipt recording versus mock pending checkout in integer cents. */
@@ -26,6 +26,21 @@ export function planMpesaCheckout(input: {
       pending: false,
       paymentAmountCents: input.requestedPaidCents,
       salePaidCents: input.requestedPaidCents,
+    };
+  }
+
+  if (input.mode === "daraja") {
+    if (input.requestedPaidCents !== input.totalCents) {
+      return { manual: false, pending: true, paymentAmountCents: 0, salePaidCents: 0, error: "stk_requires_full_amount" };
+    }
+    if (input.totalCents % 100 !== 0) {
+      return { manual: false, pending: true, paymentAmountCents: 0, salePaidCents: 0, error: "stk_requires_whole_shilling_total" };
+    }
+    return {
+      manual: false,
+      pending: true,
+      paymentAmountCents: input.totalCents,
+      salePaidCents: 0,
     };
   }
 

@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import '../core/api.dart';
@@ -262,7 +262,10 @@ class _AlertsScreenState extends ConsumerState<AlertsScreen> {
                             color: isRead ? C.muted : C.warn,
                           ),
                           title: Text(
-                            a['title'] ?? p?['name'] ?? a['kind'] ?? 'Business alert',
+                            a['title'] ??
+                                p?['name'] ??
+                                a['kind'] ??
+                                'Business alert',
                             style: TextStyle(
                               fontWeight: isRead
                                   ? FontWeight.normal
@@ -290,8 +293,15 @@ class _AlertsScreenState extends ConsumerState<AlertsScreen> {
                               }
                               if (!context.mounted) return;
                               final data = a['data'];
-                              final route = data is Map ? data['path']?.toString() : null;
-                              if (route != null && (route.startsWith('/products/') || route.startsWith('/customers/') || route == '/reports' || route == '/staff' || route == '/market-insights')) {
+                              final route = data is Map
+                                  ? data['path']?.toString()
+                                  : null;
+                              if (route != null &&
+                                  (route.startsWith('/products/') ||
+                                      route.startsWith('/customers/') ||
+                                      route == '/reports' ||
+                                      route == '/staff' ||
+                                      route == '/market-insights')) {
                                 context.go(route);
                               } else if (p?['id'] != null) {
                                 context.go('/products/${p!['id']}');

@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../core/theme.dart';
 import '../../../core/widgets/product_image.dart';
@@ -340,8 +340,8 @@ class _ActionBar extends StatelessWidget {
                 style: OutlinedButton.styleFrom(
                   minimumSize: const Size.fromHeight(40),
                   padding: EdgeInsets.symmetric(horizontal: compact ? 4 : 12),
-                  side: BorderSide(color: C.border),
-                  foregroundColor: C.emerald,
+                  side: const BorderSide(color: C.buttonOrange),
+                  foregroundColor: C.buttonOrange,
                   shape: RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(12),
                   ),

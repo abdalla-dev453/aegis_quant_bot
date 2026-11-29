@@ -97,7 +97,7 @@ The project follows a modular git workflow with specialized branches pushed to t
 - **Catalogue & Inventory Control:** Product and category management, barcode search, paginated product browsing, and CSV bulk import with dry-run preview and idempotent execution.
 - **V2 Phase A Product Power:** Product variants with separate stock ledgers, component bundles, unit conversion rules, image URL metadata, business tags, promotional prices, product status, and price history. Existing product and sale records remain readable.
 - **Stock Movement Ledger:** Audited stock intake, negative stock protection, manager override audit logs, stock counts, and automated low-stock / out-of-stock alerts.
-- **Point of Sale (POS) & Checkout:** Instant cash, bank transfer, card, customer credit, M-Pesa mock flow, and manual M-Pesa receipt verification with idempotency keys.
+- **Point of Sale (POS) & Checkout:** Cash, bank transfer, card, customer credit, M-Pesa mock or configured Daraja STK Push, manual M-Pesa confirmation, and auditable discount/price overrides.
 - **Customer Credit & Debt Ledger:** Customer balances, per-customer credit limits, debt repayment tracking, and balance-bounded partial payments.
 - **Returns & Restocking:** Full and partial item returns with optional return-to-stock re-entry and atomic sale balance updates.
 - **Receipts & Reports:** Printable and shareable PDF receipts with tenant snapshots, daily sales summaries, stock movement reports, and CSV report export.
@@ -153,8 +153,8 @@ The simplest way to start the database and API with demo seed data is via Docker
 
 ## Environment Configuration
 
-- **`backend/.env.example`**: Documents local development settings (`DATABASE_URL`, `JWT_ACCESS_SECRET`, `JWT_REFRESH_SECRET`, `ACCESS_TTL`, `REFRESH_TTL`, `ADJUSTMENT_NOTE_THRESHOLD`, `MPESA_MODE`, `MPESA_CALLBACK_SECRET`, `CORS_ORIGINS`, `TRUST_PROXY_HOPS`).
-- **`backend/.env.production.example`**: Template for production infrastructure. Requires strong random secrets from a secrets manager, a TLS database connection, strict `CORS_ORIGINS`, `NODE_ENV=production`, `MPESA_MODE=disabled`, and Swagger disabled by default.
+- **`backend/.env.example`**: Documents local development and optional sandbox Daraja settings, discount approval threshold, and callback configuration.
+- **`backend/.env.production.example`**: Template for production infrastructure. Requires strong random secrets from a secrets manager, a TLS database connection, strict `CORS_ORIGINS`, `NODE_ENV=production`, and Swagger disabled by default. Keep M-Pesa disabled until live Daraja credentials and a public HTTPS callback URL are configured.
 - **`mobile/.env.example`**: Documents Flutter client build-time defines (`API=http://10.0.2.2:3000`).
 
 ---
@@ -255,13 +255,12 @@ Comprehensive guides, specifications, and collateral are located in `docs/` and 
 
 ### Current Scope & Known Limitations
 
-- **M-Pesa Integration:** Supports manual receipt recording and demo mock callbacks; live Daraja STK Push integration is slated for subsequent releases.
+- **M-Pesa Integration:** Supports manual receipt recording, demo mock callbacks, and configured Daraja STK Push with callback settlement and manual reconciliation fallback.
 - **Offline Mode:** Encrypted cached business data, stock changes, and fully paid cash sales can be queued and synced when connectivity returns. Non-cash checkout still requires a connection; queued sales rejected by the server stay on-device for review.
 - **Single Branch:** Designed for single-shop operations with unified stock and staff.
 
 ### V1.1 Roadmap
 
-1. Live Daraja STK Push integration with automated payment reconciliation.
-2. Accountant-ready PDF and Excel report exports.
+1. Accountant-ready PDF and Excel report exports.
 3. Merchant-requested reporting intervals and tax configuration.
 4. Multi-location / multi-branch stock transfers and consolidated analytics.
