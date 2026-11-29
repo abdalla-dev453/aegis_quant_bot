@@ -5,7 +5,7 @@ Production is **not deployed by this repository**. The production Compose file i
 ## Environment and database
 
 1. Create a production PostgreSQL database with TLS, private networking, least-privilege credentials, automated backups, and point-in-time recovery if available.
-2. Copy `backend/.env.production.example` to a deployment secret store. Set unique random `JWT_ACCESS_SECRET`, `JWT_REFRESH_SECRET`, and `MPESA_CALLBACK_SECRET` values (at least 32 characters), exact `CORS_ORIGINS`, managed `DATABASE_URL`, `NODE_ENV=production`, and `MPESA_MODE=disabled` until a provider is integrated.
+2. Copy `backend/.env.production.example` to a deployment secret store. Set unique random `JWT_ACCESS_SECRET`, `JWT_REFRESH_SECRET`, and `MPESA_CALLBACK_SECRET` values (at least 32 characters), exact `CORS_ORIGINS`, managed `DATABASE_URL`, and `NODE_ENV=production`. Keep `MPESA_MODE=disabled` until live Daraja credentials and a public HTTPS callback URL are configured.
 3. Do not use `docker-compose.yml` in production. It is the local development setup and enables demo seeding. Never expose demo accounts publicly.
 4. Review the checked-in initial Prisma migration against the target database. For a new database, apply it with the production image before starting the API:
 
@@ -27,7 +27,7 @@ Production is **not deployed by this repository**. The production Compose file i
 - **Rate limits:** built-in login/register/refresh/callback limits are per API process. Put a shared limit at the ingress/gateway for horizontally scaled deployments.
 - **TLS/proxy:** terminate TLS at a maintained reverse proxy/load balancer. Configure `TRUST_PROXY_HOPS` only to the exact number of trusted proxy hops. Keep port 3000 private.
 - **Secrets:** use a secret manager or orchestrator secrets, rotate credentials, and never put production secrets in `.env`, Compose files, frontend defines, or logs.
-- **M-Pesa:** production mock mode is disabled. Live Daraja/STK support, provider credential rotation, webhook onboarding, reconciliation, and settlement monitoring are not part of this V1.
+- **M-Pesa:** production mock mode is rejected. To enable Daraja, configure `MPESA_MODE=daraja`, `MPESA_ENVIRONMENT=production`, the consumer key/secret, shortcode, passkey, and a public HTTPS `MPESA_CALLBACK_URL`; protect and rotate these with the secret manager. Verify callback delivery and settlement in staging before production.
 
 ## CI/CD outline
 
@@ -71,7 +71,7 @@ The current project has a custom StockPesa icon/splash, but the release signing 
 
 - **App name:** StockPesa – Shop Stock & Sales
 - **Short description:** Track stock, record sales, and manage customer balances.
-- **Full description:** StockPesa helps small retailers keep a clear record of products, stock received, stock adjustments, sales, receipts, and customer credit. Search or scan products at checkout, review low-stock alerts, manage staff access, and export business reports. Requires an internet connection to record sales. M-Pesa support in the current V1 is a demonstration mode only; live payments are not enabled.
+- **Full description:** StockPesa helps small retailers keep a clear record of products, stock received, stock adjustments, sales, receipts, and customer credit. Search or scan products at checkout, review low-stock alerts, manage staff access, and export business reports. Cash sales can be recorded offline and synced when internet returns. M-Pesa STK Push requires a business with live Daraja credentials enabled.
 - **Keywords:** stock management, inventory, shop sales, retail, receipts, customer credit, Kenya, biashara
 - **Screenshots plan:** Dashboard with stock summary; product list and barcode scan; cart/payment; receipt preview; customer debt/payment; alerts and reports. Use synthetic demo data only and hide personal information.
 - **Before publishing:** confirm final name/trademark, support email/site, privacy policy, data safety form, age rating, screenshots, test-device coverage, Play signing, and live-payment claims.

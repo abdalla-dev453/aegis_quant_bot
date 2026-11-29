@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:dio/dio.dart';
@@ -548,8 +548,9 @@ class _ProductsScreenState extends State<ProductsScreen> {
                     final result = await FilePicker.pickFiles(
                       type: FileType.image,
                     );
-                    if (result.isNotEmpty)
+                    if (result.isNotEmpty) {
                       setSheet(() => productPhoto = result.single);
+                    }
                   },
                   icon: const Icon(Icons.add_a_photo_outlined),
                   label: Text(

@@ -36,7 +36,8 @@ export async function enqueuePushEvent(
     SELECT u."id" FROM "User" u
     LEFT JOIN "NotificationPreference" p ON p."businessId" = u."businessId" AND p."userId" = u."id"
     WHERE u."businessId" = ${event.businessId}::uuid AND u."deletedAt" IS NULL
-      AND u."role" IN (${Prisma.join(roles)}) AND COALESCE(p.${Prisma.raw(preferenceField)}, true) = true
+      AND u."role" IN (${Prisma.join(roles.map((role) => Prisma.sql`${role}::"Role"`))})
+      AND COALESCE(p.${Prisma.raw(preferenceField)}, true) = true
       AND (${event.kind} <> 'debt_threshold' OR (
         COALESCE(p."debtThresholdEnabled", true) = true
         AND ${Number(event.data.newBalance ?? 0)} >= COALESCE(p."debtThreshold", 10000)

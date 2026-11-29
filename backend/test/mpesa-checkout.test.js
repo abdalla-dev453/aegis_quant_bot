@@ -25,3 +25,18 @@ test('mock M-Pesa remains disabled unless mock mode is explicitly enabled', () =
   assert.equal(planMpesaCheckout({ requestedPaidCents: 3000, totalCents: 3000, mode: 'disabled' }).error, 'mock_disabled');
   assert.equal(planMpesaCheckout({ requestedPaidCents: 2000, totalCents: 3000, mode: 'mock' }).error, 'mock_requires_full_amount');
 });
+
+test('Daraja STK requests the full sale amount and stays pending for callback', () => {
+  assert.deepEqual(
+    planMpesaCheckout({ requestedPaidCents: 3000, totalCents: 3000, mode: 'daraja' }),
+    { manual: false, pending: true, paymentAmountCents: 3000, salePaidCents: 0 },
+  );
+  assert.equal(
+    planMpesaCheckout({ requestedPaidCents: 2000, totalCents: 3000, mode: 'daraja' }).error,
+    'stk_requires_full_amount',
+  );
+  assert.equal(
+    planMpesaCheckout({ requestedPaidCents: 3050, totalCents: 3050, mode: 'daraja' }).error,
+    'stk_requires_whole_shilling_total',
+  );
+});

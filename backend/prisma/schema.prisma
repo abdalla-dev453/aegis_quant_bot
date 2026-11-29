@@ -368,6 +368,7 @@ model Sale {
   saleDate           DateTime       @default(now())
   subtotal           Decimal        @db.Decimal(14, 2)
   discount           Decimal        @default(0) @db.Decimal(14, 2)
+  discountReason     String?
   tax                Decimal        @default(0) @db.Decimal(14, 2)
   total              Decimal        @db.Decimal(14, 2)
   amountPaid         Decimal        @db.Decimal(14, 2)
@@ -401,6 +402,8 @@ model SaleItem {
   stockQuantity Decimal      @db.Decimal(14, 3)
   returnedQty Decimal         @default(0) @db.Decimal(14, 3)
   unitPrice   Decimal         @db.Decimal(14, 2)
+  listUnitPrice Decimal?      @db.Decimal(14, 2)
+  priceOverrideReason String?
   unitCost    Decimal         @db.Decimal(14, 2)
   discount    Decimal         @default(0) @db.Decimal(14, 2)
   lineTotal   Decimal         @db.Decimal(14, 2)

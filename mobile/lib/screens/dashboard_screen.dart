@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
@@ -690,8 +690,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                           ),
                         ),
                     ],
-                    onReorder: (oldIndex, newIndex) => setSheet(() {
-                      if (newIndex > oldIndex) newIndex--;
+                    onReorderItem: (oldIndex, newIndex) => setSheet(() {
                       final id = layout.removeAt(oldIndex);
                       layout.insert(newIndex, id);
                     }),

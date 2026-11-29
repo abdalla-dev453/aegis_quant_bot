@@ -1,5 +1,5 @@
 import 'package:cached_network_image/cached_network_image.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../core/api.dart';
 import '../theme.dart';
@@ -46,10 +46,12 @@ class ProductImage extends StatelessWidget {
             cacheKey: url,
             memCacheWidth: cacheW.round(),
             memCacheHeight: cacheH.round(),
-            placeholder: (_, __) => const _Placeholder(),
-            errorWidget: (_, __, ___) => const _Error(),
+            placeholder: (_, _) => const _Placeholder(),
+            errorWidget: (_, _, _) => const _Error(),
           );
-    return radius == null ? child : ClipRRect(borderRadius: radius, child: child);
+    return radius == null
+        ? child
+        : ClipRRect(borderRadius: radius, child: child);
   }
 }
 
@@ -57,18 +59,22 @@ class _Placeholder extends StatelessWidget {
   const _Placeholder();
   @override
   Widget build(BuildContext context) => Container(
-        color: C.border,
-        alignment: Alignment.center,
-        child: Icon(Icons.inventory_2_outlined, size: 34, color: C.muted.withValues(alpha: 0.55)),
-      );
+    color: C.border,
+    alignment: Alignment.center,
+    child: Icon(
+      Icons.inventory_2_outlined,
+      size: 34,
+      color: C.muted.withValues(alpha: 0.55),
+    ),
+  );
 }
 
 class _Error extends StatelessWidget {
   const _Error();
   @override
   Widget build(BuildContext context) => Container(
-        color: C.border,
-        alignment: Alignment.center,
-        child: const Icon(Icons.broken_image_outlined, color: C.muted, size: 34),
-      );
+    color: C.border,
+    alignment: Alignment.center,
+    child: const Icon(Icons.broken_image_outlined, color: C.muted, size: 34),
+  );
 }

@@ -3,7 +3,7 @@ import 'dart:math';
 import 'dart:typed_data';
 import 'package:dio/dio.dart';
 import 'package:file_picker/file_picker.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:pdf/widgets.dart' as pw;
@@ -461,7 +461,11 @@ class _CustomersScreenState extends State<CustomersScreen> {
           'sales': recentSales,
         });
       } catch (error) {
-        if (mounted) _message('Could not save customers for offline use: ${apiError(error)}');
+        if (mounted) {
+          _message(
+            'Could not save customers for offline use: ${apiError(error)}',
+          );
+        }
       }
       _setCustomerRows(customers);
       showingCache = false;
@@ -931,7 +935,9 @@ class _CustomerDetailScreenState extends State<CustomerDetailScreen> {
         );
       } catch (error) {
         if (mounted) {
-          _message('Could not save this customer for offline use: ${apiError(error)}');
+          _message(
+            'Could not save this customer for offline use: ${apiError(error)}',
+          );
         }
       }
       return customer;
@@ -1076,7 +1082,9 @@ class _CustomerDetailScreenState extends State<CustomerDetailScreen> {
                 color: Color(0xFFFFF0CC),
                 child: ListTile(
                   leading: Icon(Icons.cloud_off_outlined),
-                  title: Text('Showing saved customer data; it may be out of date.'),
+                  title: Text(
+                    'Showing saved customer data; it may be out of date.',
+                  ),
                 ),
               ),
             Card(
@@ -1686,7 +1694,9 @@ class _ReportsScreenState extends State<ReportsScreen> {
         });
       } catch (cacheError) {
         if (mounted) {
-          _message('Could not save reports for offline use: ${apiError(cacheError)}');
+          _message(
+            'Could not save reports for offline use: ${apiError(cacheError)}',
+          );
         }
       }
       showingCache = false;
@@ -1825,7 +1835,9 @@ class _ReportsScreenState extends State<ReportsScreen> {
                       color: Color(0xFFFFF0CC),
                       child: ListTile(
                         leading: Icon(Icons.cloud_off_outlined),
-                        title: Text('Showing saved reports; figures may be out of date.'),
+                        title: Text(
+                          'Showing saved reports; figures may be out of date.',
+                        ),
                       ),
                     ),
                   if (error != null)
@@ -2651,7 +2663,9 @@ class _StockCountsScreenState extends State<StockCountsScreen> {
       try {
         await OfflineStore().saveSnapshot('stock-counts', serverRows);
       } catch (error) {
-        if (mounted) _message('Could not save counts for offline use: ${apiError(error)}');
+        if (mounted) {
+          _message('Could not save counts for offline use: ${apiError(error)}');
+        }
       }
       final queued = await OfflineStore().loadStockQueueForCurrentUser();
       rows = _withQueuedCounts(serverRows, queued);
@@ -2681,7 +2695,8 @@ class _StockCountsScreenState extends State<StockCountsScreen> {
         'createdAt': operation['createdAt'],
         'notes': operation['payload']['notes'],
         '_count': {
-          'items': operation['payload']['totalItems'] ??
+          'items':
+              operation['payload']['totalItems'] ??
               (operation['payload']['items'] as List? ?? []).length,
         },
       });
@@ -2704,7 +2719,9 @@ class _StockCountsScreenState extends State<StockCountsScreen> {
         await OfflineStore().saveSnapshot('stock-count-$id', r.data);
       } catch (error) {
         if (mounted) {
-          _message('Could not save this count for offline use: ${apiError(error)}');
+          _message(
+            'Could not save this count for offline use: ${apiError(error)}',
+          );
         }
       }
       if (mounted) {
@@ -2723,7 +2740,9 @@ class _StockCountsScreenState extends State<StockCountsScreen> {
               identity['id'] == null ||
               identity['businessId'] == null ||
               catalog == null) {
-            _message('Reconnect to prepare this device before starting an offline count.');
+            _message(
+              'Reconnect to prepare this device before starting an offline count.',
+            );
             return;
           }
           if (!['OWNER', 'MANAGER'].contains(identity['role'])) {
@@ -2732,9 +2751,7 @@ class _StockCountsScreenState extends State<StockCountsScreen> {
           }
           final products = (catalog['products'] as List? ?? [])
               .where((product) => product['active'] != false)
-              .map(
-                (product) => Map<String, dynamic>.from(product as Map),
-              )
+              .map((product) => Map<String, dynamic>.from(product as Map))
               .toList();
           if (products.isEmpty) {
             _message('No saved products are available for an offline count.');
@@ -2786,7 +2803,9 @@ class _StockCountsScreenState extends State<StockCountsScreen> {
             await load();
           }
         } catch (storageError) {
-          _message('Could not save this offline count: ${apiError(storageError)}');
+          _message(
+            'Could not save this offline count: ${apiError(storageError)}',
+          );
         }
         return;
       }
@@ -2814,7 +2833,9 @@ class _StockCountsScreenState extends State<StockCountsScreen> {
                 if (showingCache && i == 0) {
                   return const ListTile(
                     leading: Icon(Icons.cloud_off_outlined),
-                    title: Text('Showing saved counts; status may be out of date.'),
+                    title: Text(
+                      'Showing saved counts; status may be out of date.',
+                    ),
                   );
                 }
                 final c = rows[i - (showingCache ? 1 : 0)] as Map;
@@ -2867,7 +2888,11 @@ class _CountDetailScreenState extends State<CountDetailScreen> {
       try {
         await OfflineStore().saveSnapshot('stock-count-${widget.id}', data);
       } catch (error) {
-        if (mounted) _message('Could not save this count for offline use: ${apiError(error)}');
+        if (mounted) {
+          _message(
+            'Could not save this count for offline use: ${apiError(error)}',
+          );
+        }
       }
       showingCache = false;
     } catch (e) {
@@ -2914,7 +2939,9 @@ class _CountDetailScreenState extends State<CountDetailScreen> {
     );
     if (n != null) {
       if (n < 0 || n * 1000 != (n * 1000).roundToDouble()) {
-        _message('Counted quantity must be nonnegative and use at most 3 decimals.');
+        _message(
+          'Counted quantity must be nonnegative and use at most 3 decimals.',
+        );
         return;
       }
       try {
@@ -2930,7 +2957,8 @@ class _CountDetailScreenState extends State<CountDetailScreen> {
                 .map((row) => Map<String, dynamic>.from(row as Map))
                 .toList();
             final index = items.indexWhere(
-              (row) => row['productId'].toString() == item['productId'].toString(),
+              (row) =>
+                  row['productId'].toString() == item['productId'].toString(),
             );
             if (index >= 0) items[index]['countedQty'] = n;
             data = {...data, 'items': items, '_offlineDraft': true};
@@ -2963,7 +2991,9 @@ class _CountDetailScreenState extends State<CountDetailScreen> {
               if (identity == null ||
                   identity['id'] == null ||
                   identity['businessId'] == null) {
-                throw StateError('Reconnect to prepare this device for offline stock updates.');
+                throw StateError(
+                  'Reconnect to prepare this device for offline stock updates.',
+                );
               }
               final operationId = store.newOperationId();
               await store.enqueueStockOperation({
@@ -2987,7 +3017,9 @@ class _CountDetailScreenState extends State<CountDetailScreen> {
             }
             return;
           } catch (storageError) {
-            _message('Could not save this count offline: ${apiError(storageError)}');
+            _message(
+              'Could not save this count offline: ${apiError(storageError)}',
+            );
             return;
           }
         }
@@ -2998,7 +3030,9 @@ class _CountDetailScreenState extends State<CountDetailScreen> {
 
   Future<void> complete() async {
     if (showingCache) {
-      _message('Reconnect to verify the latest stock before completing this count.');
+      _message(
+        'Reconnect to verify the latest stock before completing this count.',
+      );
       return;
     }
     try {
@@ -3023,19 +3057,19 @@ class _CountDetailScreenState extends State<CountDetailScreen> {
         ? const Center(child: CircularProgressIndicator())
         : ListView.separated(
             itemCount:
-                (data['items'] as List? ?? []).length +
-                (showingCache ? 1 : 0),
+                (data['items'] as List? ?? []).length + (showingCache ? 1 : 0),
             separatorBuilder: (_, _) => const Divider(height: 1),
             itemBuilder: (context, i) {
               if (showingCache && i == 0) {
                 return const ListTile(
                   leading: Icon(Icons.cloud_off_outlined),
-                  title: Text('Offline draft · saved values will sync when connected.'),
+                  title: Text(
+                    'Offline draft · saved values will sync when connected.',
+                  ),
                 );
               }
-              final item = (data['items'] as List)[
-                i - (showingCache ? 1 : 0)
-              ] as Map;
+              final item =
+                  (data['items'] as List)[i - (showingCache ? 1 : 0)] as Map;
               return ListTile(
                 title: Text(item['product']?['name'] ?? ''),
                 subtitle: Text('System: ${item['systemQty']}'),

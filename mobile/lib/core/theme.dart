@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:intl/intl.dart';
 
@@ -6,6 +6,7 @@ class C {
   static const emerald = Color(0xFF2868B2),
       forest = Color(0xFF174B82),
       amber = Color(0xFFF5A524),
+      buttonOrange = Color(0xFFB45309),
       coral = Color(0xFFFF7043),
       bg = Color(0xFFF4F7FB),
       ink = Color(0xFF172033),
@@ -105,13 +106,33 @@ ThemeData stockPesaTheme({bool dark = false}) => ThemeData(
   ),
   filledButtonTheme: FilledButtonThemeData(
     style: FilledButton.styleFrom(
+      backgroundColor: C.amber,
+      foregroundColor: C.ink,
       minimumSize: const Size.fromHeight(52),
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
     ),
   ),
+  elevatedButtonTheme: ElevatedButtonThemeData(
+    style: ElevatedButton.styleFrom(
+      backgroundColor: C.amber,
+      foregroundColor: C.ink,
+    ),
+  ),
+  outlinedButtonTheme: OutlinedButtonThemeData(
+    style: OutlinedButton.styleFrom(
+      foregroundColor: C.buttonOrange,
+      side: const BorderSide(color: C.buttonOrange),
+    ),
+  ),
+  textButtonTheme: TextButtonThemeData(
+    style: TextButton.styleFrom(foregroundColor: C.buttonOrange),
+  ),
+  iconButtonTheme: IconButtonThemeData(
+    style: IconButton.styleFrom(foregroundColor: C.buttonOrange),
+  ),
   floatingActionButtonTheme: const FloatingActionButtonThemeData(
-    backgroundColor: C.coral,
-    foregroundColor: Colors.white,
+    backgroundColor: C.amber,
+    foregroundColor: C.ink,
   ),
   snackBarTheme: SnackBarThemeData(
     backgroundColor: dark ? const Color(0xFF1B2A23) : C.ink,

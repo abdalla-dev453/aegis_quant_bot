@@ -8,11 +8,53 @@ import { join } from "node:path";
 import { AppModule } from "./app.module";
 async function bootstrap() {
   const production = process.env.NODE_ENV === "production";
-  if (!['disabled', 'mock'].includes(process.env.MPESA_MODE ?? 'mock')) {
-    throw new Error("MPESA_MODE must be either 'disabled' or 'mock' for the current V1 provider support");
+  const mpesaMode = process.env.MPESA_MODE ?? "mock";
+  if (!["disabled", "mock", "daraja"].includes(mpesaMode)) {
+    throw new Error("MPESA_MODE must be 'disabled', 'mock', or 'daraja'");
   }
-  if (production && process.env.MPESA_MODE !== "disabled") {
-    throw new Error("Production must set MPESA_MODE=disabled until a live payment provider is configured");
+  if (production && mpesaMode === "mock") {
+    throw new Error("Production cannot use MPESA_MODE=mock");
+  }
+  if (mpesaMode === "daraja") {
+    for (const key of [
+      "MPESA_CONSUMER_KEY",
+      "MPESA_CONSUMER_SECRET",
+      "MPESA_SHORTCODE",
+      "MPESA_PASSKEY",
+      "MPESA_CALLBACK_URL",
+      "MPESA_CALLBACK_SECRET",
+    ]) {
+      if (!process.env[key]?.trim()) {
+        throw new Error(`${key} is required when MPESA_MODE=daraja`);
+      }
+    }
+    if (
+      production &&
+      !process.env.MPESA_CALLBACK_URL!.startsWith("https://")
+    ) {
+      throw new Error("Production M-Pesa callback URL must use HTTPS");
+    }
+    if (production && process.env.MPESA_ENVIRONMENT !== "production") {
+      throw new Error(
+        "Production requires MPESA_ENVIRONMENT=production for live M-Pesa",
+      );
+    }
+    if (
+      process.env.MPESA_TRANSACTION_TYPE &&
+      !["CustomerPayBillOnline", "CustomerBuyGoodsOnline"].includes(
+        process.env.MPESA_TRANSACTION_TYPE,
+      )
+    ) {
+      throw new Error(
+        "MPESA_TRANSACTION_TYPE must be CustomerPayBillOnline or CustomerBuyGoodsOnline",
+      );
+    }
+    if (
+      process.env.MPESA_ENVIRONMENT &&
+      !["sandbox", "production"].includes(process.env.MPESA_ENVIRONMENT)
+    ) {
+      throw new Error("MPESA_ENVIRONMENT must be sandbox or production");
+    }
   }
   const corsOrigins = (process.env.CORS_ORIGINS ?? "")
     .split(",")
@@ -34,9 +76,15 @@ async function bootstrap() {
   }
   const port = Number(process.env.PORT ?? 3000);
   const adjustmentThreshold = Number(process.env.ADJUSTMENT_NOTE_THRESHOLD ?? 10);
+  const discountThreshold = Number(
+    process.env.DISCOUNT_REASON_THRESHOLD_PERCENT ?? 10,
+  );
   const proxyHops = Number(process.env.TRUST_PROXY_HOPS ?? 0);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("PORT must be a valid TCP port");
   if (!Number.isFinite(adjustmentThreshold) || adjustmentThreshold < 0) throw new Error("ADJUSTMENT_NOTE_THRESHOLD must be zero or greater");
+  if (!Number.isFinite(discountThreshold) || discountThreshold < 0 || discountThreshold > 100) {
+    throw new Error("DISCOUNT_REASON_THRESHOLD_PERCENT must be from 0 to 100");
+  }
   if (!Number.isInteger(proxyHops) || proxyHops < 0 || proxyHops > 10) throw new Error("TRUST_PROXY_HOPS must be an integer from 0 to 10");
 
   const app = await NestFactory.create(AppModule, { bodyParser: false });
@@ -114,6 +162,7 @@ async function bootstrap() {
     "POST /auth/register": { count: 5, window: 60 * 60_000 },
     "POST /auth/refresh": { count: 30, window: 60_000 },
     "POST /payments/mpesa/callback": { count: 120, window: 60_000 },
+    "POST /payments/mpesa/daraja-callback": { count: 120, window: 60_000 },
   };
   app.use((req, res, next) => {
     const limit = limits[`${req.method} ${req.path}`];

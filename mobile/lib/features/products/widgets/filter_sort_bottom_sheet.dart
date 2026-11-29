@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../core/theme.dart';
 
@@ -44,7 +44,8 @@ class FilterSortBottomSheet extends StatefulWidget {
   final String sortOrder;
   final List<dynamic> categories;
 
-  static Future<FilterResult?> show(BuildContext context, {
+  static Future<FilterResult?> show(
+    BuildContext context, {
     String? categoryId,
     String stockStatus = 'ALL',
     String? brand,
@@ -132,7 +133,10 @@ class _FilterSortBottomSheetState extends State<FilterSortBottomSheet> {
             Container(
               height: 4,
               width: 36,
-              decoration: BoxDecoration(color: C.border, borderRadius: BorderRadius.circular(2)),
+              decoration: BoxDecoration(
+                color: C.border,
+                borderRadius: BorderRadius.circular(2),
+              ),
             ),
             const SizedBox(height: 12),
             Padding(
@@ -141,7 +145,9 @@ class _FilterSortBottomSheetState extends State<FilterSortBottomSheet> {
                 children: [
                   Text(
                     'Filter & sort',
-                    style: Theme.of(context).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w800),
+                    style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                      fontWeight: FontWeight.w800,
+                    ),
                   ),
                   const Spacer(),
                   TextButton(
@@ -165,100 +171,165 @@ class _FilterSortBottomSheetState extends State<FilterSortBottomSheet> {
                 controller: controller,
                 padding: const EdgeInsets.symmetric(horizontal: 16),
                 children: [
-                  Text('Stock status', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w800, color: mutedOn(context))),
+                  Text(
+                    'Stock status',
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w800,
+                      color: mutedOn(context),
+                    ),
+                  ),
                   const SizedBox(height: 8),
                   Wrap(
                     spacing: 8,
                     runSpacing: 8,
-                    children: ['ALL', 'IN_STOCK', 'LOW_STOCK', 'OUT_OF_STOCK'].map((s) {
-                      final selected = _stockStatus == s;
-                      return ChoiceChip(
-                        label: Text(s.replaceAll('_', ' ')),
-                        selected: selected,
-                        onSelected: (_) => setState(() => _stockStatus = s),
-                        selectedColor: C.emerald.withValues(alpha: 0.15),
-                        labelStyle: TextStyle(
-                          color: selected ? C.emerald : colors.onSurface,
-                          fontWeight: selected ? FontWeight.w800 : FontWeight.w600,
-                        ),
-                        side: BorderSide(color: selected ? C.emerald : C.border),
-                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                        backgroundColor: colors.surface,
-                      );
-                    }).toList(),
+                    children: ['ALL', 'IN_STOCK', 'LOW_STOCK', 'OUT_OF_STOCK']
+                        .map((s) {
+                          final selected = _stockStatus == s;
+                          return ChoiceChip(
+                            label: Text(s.replaceAll('_', ' ')),
+                            selected: selected,
+                            onSelected: (_) => setState(() => _stockStatus = s),
+                            selectedColor: C.emerald.withValues(alpha: 0.15),
+                            labelStyle: TextStyle(
+                              color: selected ? C.emerald : colors.onSurface,
+                              fontWeight: selected
+                                  ? FontWeight.w800
+                                  : FontWeight.w600,
+                            ),
+                            side: BorderSide(
+                              color: selected ? C.emerald : C.border,
+                            ),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            backgroundColor: colors.surface,
+                          );
+                        })
+                        .toList(),
                   ),
                   const SizedBox(height: 16),
-                  Text('Category', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w800, color: mutedOn(context))),
+                  Text(
+                    'Category',
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w800,
+                      color: mutedOn(context),
+                    ),
+                  ),
                   const SizedBox(height: 8),
                   DropdownButtonFormField<String?>(
-                    value: _categoryId,
+                    initialValue: _categoryId,
                     isExpanded: true,
                     decoration: const InputDecoration(
                       labelText: 'Category',
                       border: OutlineInputBorder(),
-                      contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 14),
+                      contentPadding: EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 14,
+                      ),
                     ),
                     items: [
-                      const DropdownMenuItem<String?>(value: null, child: Text('All categories')),
+                      const DropdownMenuItem<String?>(
+                        value: null,
+                        child: Text('All categories'),
+                      ),
                       ...widget.categories.map((c) {
                         final row = Map<String, dynamic>.from(c as Map);
                         return DropdownMenuItem<String?>(
                           value: row['id']?.toString(),
-                          child: Text(row['name']?.toString() ?? 'Category', overflow: TextOverflow.ellipsis),
+                          child: Text(
+                            row['name']?.toString() ?? 'Category',
+                            overflow: TextOverflow.ellipsis,
+                          ),
                         );
                       }),
                     ],
                     onChanged: (v) => setState(() => _categoryId = v),
                   ),
                   const SizedBox(height: 16),
-                  Text('Brand (optional)', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w800, color: mutedOn(context))),
+                  Text(
+                    'Brand (optional)',
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w800,
+                      color: mutedOn(context),
+                    ),
+                  ),
                   const SizedBox(height: 8),
                   TextFormField(
                     controller: _brandCtrl,
                     decoration: const InputDecoration(
                       labelText: 'Brand',
                       border: OutlineInputBorder(),
-                      contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 14),
+                      contentPadding: EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 14,
+                      ),
                     ),
-                    onChanged: (v) => setState(() => _brand = v.trim().isEmpty ? null : v.trim()),
+                    onChanged: (v) => setState(
+                      () => _brand = v.trim().isEmpty ? null : v.trim(),
+                    ),
                   ),
                   const SizedBox(height: 16),
-                  Text('Price range (optional)', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w800, color: mutedOn(context))),
+                  Text(
+                    'Price range (optional)',
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w800,
+                      color: mutedOn(context),
+                    ),
+                  ),
                   const SizedBox(height: 8),
                   Row(
                     children: [
                       Expanded(
-                          child: TextFormField(
-                            controller: _priceMinCtrl,
-                            keyboardType: TextInputType.number,
-                            decoration: const InputDecoration(
-                              labelText: 'Min',
-                              border: OutlineInputBorder(),
-                              contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 14),
+                        child: TextFormField(
+                          controller: _priceMinCtrl,
+                          keyboardType: TextInputType.number,
+                          decoration: const InputDecoration(
+                            labelText: 'Min',
+                            border: OutlineInputBorder(),
+                            contentPadding: EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 14,
                             ),
-                            onChanged: (v) => setState(() => _priceMin = num.tryParse(v)),
                           ),
+                          onChanged: (v) =>
+                              setState(() => _priceMin = num.tryParse(v)),
+                        ),
                       ),
                       const SizedBox(width: 10),
                       Expanded(
-                          child: TextFormField(
-                            controller: _priceMaxCtrl,
-                            keyboardType: TextInputType.number,
-                            decoration: const InputDecoration(
-                              labelText: 'Max',
-                              border: OutlineInputBorder(),
-                              contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 14),
+                        child: TextFormField(
+                          controller: _priceMaxCtrl,
+                          keyboardType: TextInputType.number,
+                          decoration: const InputDecoration(
+                            labelText: 'Max',
+                            border: OutlineInputBorder(),
+                            contentPadding: EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 14,
                             ),
-                            onChanged: (v) => setState(() => _priceMax = num.tryParse(v)),
                           ),
+                          onChanged: (v) =>
+                              setState(() => _priceMax = num.tryParse(v)),
+                        ),
                       ),
                     ],
                   ),
                   const SizedBox(height: 20),
-                  Text('Sort by', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w800, color: mutedOn(context))),
+                  Text(
+                    'Sort by',
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w800,
+                      color: mutedOn(context),
+                    ),
+                  ),
                   const SizedBox(height: 8),
                   RadioGroup<String>(
-                    groupValue: '${_sortBy}|$_sortOrder',
+                    groupValue: '$_sortBy|$_sortOrder',
                     onChanged: (v) {
                       if (v == null) return;
                       final parts = v.split('|');
@@ -292,7 +363,9 @@ class _FilterSortBottomSheetState extends State<FilterSortBottomSheet> {
                     onPressed: () => Navigator.pop(context),
                     style: OutlinedButton.styleFrom(
                       minimumSize: const Size.fromHeight(52),
-                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(14),
+                      ),
                     ),
                     child: const Text('Cancel'),
                   ),
@@ -301,19 +374,24 @@ class _FilterSortBottomSheetState extends State<FilterSortBottomSheet> {
                 Expanded(
                   child: FilledButton(
                     onPressed: () {
-                      Navigator.pop(context, FilterResult(
-                        categoryId: _categoryId,
-                        stockStatus: _stockStatus,
-                        brand: _brand,
-                        priceMin: _priceMin,
-                        priceMax: _priceMax,
-                        sortBy: _sortBy,
-                        sortOrder: _sortOrder,
-                      ));
+                      Navigator.pop(
+                        context,
+                        FilterResult(
+                          categoryId: _categoryId,
+                          stockStatus: _stockStatus,
+                          brand: _brand,
+                          priceMin: _priceMin,
+                          priceMax: _priceMax,
+                          sortBy: _sortBy,
+                          sortOrder: _sortOrder,
+                        ),
+                      );
                     },
                     style: FilledButton.styleFrom(
                       minimumSize: const Size.fromHeight(52),
-                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(14),
+                      ),
                     ),
                     child: const Text('Apply'),
                   ),
