@@ -23,10 +23,9 @@ from pathlib import Path
 from queue import Empty, Queue
 from typing import Any, cast
 
-try:
-    import MetaTrader5 as mt5
-except ImportError:  # pragma: no cover - Linux/test environment only.
-    mt5 = cast(Any, None)
+# MetaTrader5 is imported lazily inside operations to avoid import-time
+# hangs on hosts without the terminal installed.
+mt5 = None
 
 from config import CREDENTIALS, EXECUTION, RISK, SYMBOL_CORRELATIONS
 from audit_log import append_audit_event
@@ -1157,6 +1156,19 @@ def _retcode_to_text(code: int) -> str:
         mt5.TRADE_RETCODE_BUSY: "BUSY",
     }
     return mapping.get(code, f"UNKNOWN_{code}")
+
+
+def classify_execution_result(result: dict[str, Any] | None) -> str:
+    """Return an operator-facing status without treating partial fills as complete."""
+    if result is None:
+        return "blocked_or_rejected"
+    if result.get("paper"):
+        return "paper_preflight_passed"
+    if result.get("partial_fill"):
+        return "partial_fill_reconciliation_required"
+    if result.get("order"):
+        return "order_filled"
+    return "blocked_or_rejected"
 
 
 # ------------------------------------------------------------------

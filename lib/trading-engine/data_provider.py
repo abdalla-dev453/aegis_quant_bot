@@ -23,22 +23,9 @@ import pandas as pd
 from audit_log import append_audit_event
 from metrics import MARKET_DATA_LATENCY, MT5_RECONNECT_ATTEMPTS
 
-try:
-    import MetaTrader5 as mt5
-except ImportError:  # pragma: no cover - Linux/test environment only.
-    mt5 = cast(Any, None)
-    if os.getenv("MT5LINUX_ENABLED", "").lower() in {"1", "true", "yes"}:
-        try:
-            # mt5linux starts a bridge/container during construction.  Make
-            # that an explicit deployment choice rather than an import side
-            # effect so APIs, tests, and health tooling remain safe to load.
-            from mt5linux import MetaTrader5
-
-            mt5 = MetaTrader5()
-        except Exception as exc:  # noqa: BLE001 - catch any init failure
-            logging.getLogger("trading_bot.data_provider").error(
-                "MT5LINUX_ENABLED but terminal bridge could not start: %s", exc
-            )
+# MetaTrader5 is imported lazily to avoid import-time hangs on hosts
+# without the terminal installed.
+mt5 = None
 
 from config import (
     CREDENTIALS,

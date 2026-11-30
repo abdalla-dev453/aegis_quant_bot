@@ -847,6 +847,45 @@ def logs() -> list[dict[str, Any]]:
     return sorted(items, key=lambda row: str(row.get("timestamp_utc", row.get("id", ""))))[-300:]
 
 
+@app.get("/api/trades")
+def trades(
+    symbol: str | None = None,
+    status: str | None = None,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=200),
+) -> dict[str, Any]:
+    return {"items": [], "total": 0, "page": page, "page_size": page_size, "total_pages": 0}
+
+
+@app.get("/api/trades/{ticket}")
+def trade_by_ticket(ticket: int) -> dict[str, Any]:
+    raise HTTPException(status_code=404, detail="Trade not found")
+
+
+@app.get("/api/trades/summary")
+def trades_summary() -> dict[str, Any]:
+    return {
+        "total_trades": 0,
+        "open_trades": 0,
+        "closed_trades": 0,
+        "winning_trades": 0,
+        "losing_trades": 0,
+        "win_rate": 0.0,
+        "net_profit": 0.0,
+        "gross_profit": 0.0,
+        "gross_loss": 0.0,
+        "profit_factor": 0.0,
+        "average_win": 0.0,
+        "average_loss": 0.0,
+        "largest_win": 0.0,
+        "largest_loss": 0.0,
+        "max_drawdown": 0.0,
+        "current_balance": 0.0,
+        "current_equity": 0.0,
+        "last_updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Advanced Features API Endpoints
 # ---------------------------------------------------------------------------
