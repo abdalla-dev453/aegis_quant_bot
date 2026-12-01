@@ -20,6 +20,7 @@ from app.contracts import (
     HeartbeatResponse,
     SignalAckRequest,
     SignalAckResponse,
+    SignalCreate,
     SignalDelivery,
     SignalRationale,
     SignalState,
@@ -519,36 +520,89 @@ async def create_trade_report(
         await session.commit()
         return {"accepted": True}
 
-    report = TradeReport(
+
+@router.post(
+    "/signals/ingest",
+    response_model=SignalAckResponse,
+    status_code=status.HTTP_201_CREATED,
+    responses={
+        401: {"model": ErrorResponse},
+        404: {"model": ErrorResponse},
+        422: {"model": ErrorResponse},
+    },
+)
+async def ingest_signal(
+    payload: SignalCreate,
+    request: Request,
+    session: SessionDep,
+    redis: RedisDep,
+) -> SignalAckResponse:
+    """Ingest a signal from the trading engine (server-to-server).
+    
+    This endpoint is authenticated via API_TOKEN (same as other EA endpoints)
+    and allows the AI trading engine to push signals to devices.
+    """
+    client_ip = request.client.host if request.client else "unknown"
+    await enforce_rate_limit(redis, f"rate:ea:ingest:{client_ip}", 100)
+
+    # Verify the device exists and is active
+    device = await session.scalar(
+        select(Device).where(
+            Device.id == payload.device_id,
+            Device.status == "ACTIVE",
+        )
+    )
+    if device is None:
+        raise APIError(
+            "device_not_found",
+            "Device not found or not active",
+            status.HTTP_404_NOT_FOUND,
+        )
+
+    # Verify signal doesn't already exist (idempotency)
+    existing = await session.scalar(
+        select(Signal).where(Signal.id == payload.signal_id)
+    )
+    if existing is not None:
+        return SignalAckResponse(signal_id=existing.id, state=SignalState(existing.state), accepted=True)
+
+    # Create the signal
+    signal = Signal(
+        id=payload.signal_id,
         user_id=device.user_id,
         device_id=device.id,
-        signal_id=payload.signal_id,
-        external_order_id=payload.ticket,
         symbol=payload.symbol,
-        side=payload.side.value,
+        action=payload.action.value,
+        reference_price=payload.reference_price,
+        point_size=payload.point_size,
+        max_deviation_points=payload.max_deviation_points,
         volume=payload.volume,
-        entry_price=payload.execution_price,
-        exit_price=payload.exit_price,
-        slippage_points=payload.slippage_points,
-        commission=payload.commission,
-        swap=payload.swap,
-        realized_pnl=payload.profit,
-        opened_at=payload.opened_at,
-        closed_at=payload.closed_at,
+        stop_loss=payload.stop_loss,
+        take_profit=payload.take_profit,
+        confidence=payload.confidence,
+        rationale=payload.rationale.model_dump(mode="json"),
+        model_version=payload.model_version,
+        state=SignalState.CREATED.value,
+        expires_at=payload.expires_at,
     )
-    session.add(report)
+    session.add(signal)
+    session.add(
+        SignalEvent(
+            signal_id=signal.id,
+            device_id=device.id,
+            from_state=None,
+            to_state=SignalState.CREATED.value,
+            source="TRADING_ENGINE",
+            occurred_at=datetime.now(UTC),
+        )
+    )
     await session.commit()
 
     await publish_user_event(
         redis,
         device.user_id,
-        "trade.reported",
-        {
-            "device_id": str(device.id),
-            "ticket": payload.ticket,
-            "symbol": payload.symbol,
-            "profit": str(payload.profit) if payload.profit is not None else None,
-        },
+        "signal.created",
+        {"signal_id": str(signal.id), "symbol": signal.symbol, "action": signal.action},
     )
 
-    return {"accepted": True}
+    return SignalAckResponse(signal_id=signal.id, state=SignalState.CREATED, accepted=True)

@@ -531,6 +531,30 @@ class AdvancedRiskConfig:
     volatility_ratio_low: float = 0.5
 
 
+# ---------------------------------------------------------------
+# EA Bridge Configuration
+# ---------------------------------------------------------------
+@dataclass(frozen=True)
+class EABridgeConfig:
+    """Configuration for pushing signals to the EA Bridge API."""
+    enabled: bool = os.getenv("EA_BRIDGE_ENABLED", "false").lower() == "true"
+    base_url: str = os.getenv("EA_BRIDGE_URL", "http://127.0.0.1:8000")
+    api_token: str = os.getenv("EA_BRIDGE_API_TOKEN", "")
+    timeout_seconds: float = _env_float("EA_BRIDGE_TIMEOUT", 5.0)
+    max_retries: int = _env_int("EA_BRIDGE_MAX_RETRIES", 3)
+    # Device ID to push signals to (required when enabled)
+    device_id: str = os.getenv("EA_BRIDGE_DEVICE_ID", "")
+    
+    def validate(self) -> None:
+        if self.enabled:
+            if not self.base_url:
+                raise ValueError("EA_BRIDGE_URL must be set when EA_BRIDGE_ENABLED=true")
+            if not self.api_token:
+                raise ValueError("EA_BRIDGE_API_TOKEN must be set when EA_BRIDGE_ENABLED=true")
+            if not self.device_id:
+                raise ValueError("EA_BRIDGE_DEVICE_ID must be set when EA_BRIDGE_ENABLED=true")
+
+
 # Single point of truth every other module imports.
 CREDENTIALS = MT5Credentials()
 NEWS_CONFIG = NewsAPIConfig()
@@ -546,6 +570,7 @@ PREDICTION = PredictionConfig()
 SELF_HEALING = SelfHealingConfig()
 ADAPTIVE = AdaptiveConfig()
 ADVANCED_RISK = AdvancedRiskConfig()
+EA_BRIDGE = EABridgeConfig()
 
 # Max retries / backoff ceiling for connection-level operations.
 MAX_RECONNECT_ATTEMPTS = 5

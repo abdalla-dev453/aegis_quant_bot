@@ -103,6 +103,7 @@ def test_fill_risk_uses_stable_position_identifier(monkeypatch) -> None:
             position_id=9876, symbol="EURUSD", ticket=kwargs["ticket"],
         )],
     ))
+    monkeypatch.setattr(execution, "record_open_position", lambda *args, **kwargs: None)
     recorded = []
     monkeypatch.setattr(execution, "_record_original_risk", lambda position_id, risk: recorded.append((position_id, risk)))
 
@@ -122,7 +123,7 @@ def test_unreconciled_fill_pauses_entries(monkeypatch) -> None:
     assert controls[0][1]["source"] == "POSITION_RECONCILIATION"
 
 
-def test_place_order_respects_runtime_control(monkeypatch) -> None:
+def test_place_order_respects_runtime_control(tmp_path, monkeypatch) -> None:
     def fake_asdict(self):
         return {"order": 1, "retcode": 0, "price": 1.1, "comment": "ok"}
 
@@ -138,7 +139,7 @@ def test_place_order_respects_runtime_control(monkeypatch) -> None:
         order_send=lambda _: SimpleNamespace(order=1, retcode=0, price=1.1, comment="ok", _asdict=fake_asdict),
         orders_get=list,
         positions_get=lambda **_: [],
-        symbol_info_tick=lambda _: SimpleNamespace(ask=1.1, bid=1.0995),
+        symbol_info_tick=lambda _: SimpleNamespace(ask=1.1, bid=1.0996),
         last_error=lambda: "",
         account_info=lambda: SimpleNamespace(equity=1000, balance=1000, margin=100, margin_free=900, margin_level=1000),
         symbol_info=lambda _: SimpleNamespace(digits=5, volume_min=0.01, volume_max=100, trade_stops_level=10, trade_freeze_level=0, trade_mode=True),
@@ -147,7 +148,7 @@ def test_place_order_respects_runtime_control(monkeypatch) -> None:
     monkeypatch.setattr(execution, "get_account_equity", lambda: 10000.0)
     monkeypatch.setattr(execution, "get_open_positions", lambda **_: [])
     monkeypatch.setattr(execution, "calculate_lot_size", lambda *a, **k: 0.1)
-    monkeypatch.setattr(execution, "calculate_sl_tp", lambda *a, **k: (1.099, 1.102))
+    monkeypatch.setattr(execution, "calculate_sl_tp", lambda *a, **k: (1.099, 1.1031))
     monkeypatch.setattr(execution, "check_daily_loss_guard", lambda: False)
     monkeypatch.setattr(execution, "check_max_drawdown_guard", lambda: False)
     monkeypatch.setattr(execution, "check_weekly_loss_guard", lambda: False)
@@ -155,13 +156,15 @@ def test_place_order_respects_runtime_control(monkeypatch) -> None:
     monkeypatch.setattr(execution, "_record_filled_trade", lambda: None)
     monkeypatch.setattr(execution, "_record_fill_risk_or_halt", lambda *args: True)
     monkeypatch.setattr(execution, "control_state", runtime_state.control_state)
+    monkeypatch.setattr(runtime_state, "_CONTROL_STATE_FILE", tmp_path / "control.json")
+    monkeypatch.setattr(runtime_state, "append_audit_event", lambda *args: None)
     monkeypatch.setattr(data_provider, "validate_symbol_trade_constraints", lambda *_, **__: None)
     monkeypatch.setattr(
         execution,
         "_get_symbol",
         lambda _: SimpleNamespace(
-            info=SimpleNamespace(digits=5, point=0.0001, volume_min=0.01, volume_max=100),
-            tick_size=0.0001,
+            info=SimpleNamespace(digits=5, point=0.00001, volume_min=0.01, volume_max=100),
+            tick_size=0.00001,
             tick_value=10.0,
             step=0.01,
             step_decimals=2,

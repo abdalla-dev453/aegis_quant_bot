@@ -16,12 +16,66 @@ from app.routes.app import router as app_router
 from app.routes.ea import router as ea_router
 
 
+class MockRedis:
+    """Mock Redis for development without Redis server."""
+    
+    def __init__(self):
+        self._pubsub_channels = {}
+        self._data = {}
+    
+    async def ping(self):
+        return True
+    
+    async def aclose(self):
+        pass
+    
+    async def get(self, key: str):
+        return self._data.get(key)
+    
+    async def set(self, key: str, value: str, ex: int | None = None):
+        self._data[key] = value
+        return True
+    
+    async def delete(self, *keys):
+        for key in keys:
+            self._data.pop(key, None)
+        return len(keys)
+    
+    def pubsub(self):
+        return MockPubSub(self)
+    
+    async def publish(self, channel: str, message: str):
+        return 0
+
+
+class MockPubSub:
+    def __init__(self, redis):
+        self._redis = redis
+        self._subscribed = set()
+    
+    async def subscribe(self, channel: str):
+        self._subscribed.add(channel)
+    
+    async def unsubscribe(self, channel: str):
+        self._subscribed.discard(channel)
+    
+    async def get_message(self, ignore_subscribe_messages: bool = True, timeout: float | None = None):
+        return None
+    
+    async def aclose(self):
+        pass
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
     engine = create_async_engine(str(settings.database_url), pool_pre_ping=True)
     session_factory = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
-    redis: Redis = from_url(str(settings.redis_url), decode_responses=True)
+    
+    if settings.redis_url:
+        redis: Redis = from_url(str(settings.redis_url), decode_responses=True)
+    else:
+        redis = MockRedis()
 
     app.state.engine = engine
     app.state.session_factory = session_factory

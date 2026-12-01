@@ -178,6 +178,23 @@ class TestSLTP:
             calculate_sl_tp("EURUSD", TradeDirection.NONE, 1.1000, 0.0050)
 
 
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [
+        (None, "blocked_or_rejected"),
+        ({}, "blocked_or_rejected"),
+        ({"paper": True, "request": {}}, "paper_preflight_passed"),
+        ({"order": 12, "volume": 0.1}, "order_filled"),
+        (
+            {"order": 12, "volume": 0.04, "partial_fill": True},
+            "partial_fill_reconciliation_required",
+        ),
+    ],
+)
+def test_execution_result_classifies_partial_fill_as_reconciliation_required(result, expected):
+    assert execution.classify_execution_result(result) == expected
+
+
 class TestTradeGuards:
     def test_halt_on_max_concurrent(self, monkeypatch):
         monkeypatch.setattr(execution, "control_state", lambda: {"status": "RUNNING", "entriesAllowed": True})

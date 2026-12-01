@@ -4,7 +4,15 @@ from __future__ import annotations
 
 import pytest
 
+import audit_log
 import runtime_state
+
+
+@pytest.fixture(autouse=True)
+def isolate_persistence_files(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(runtime_state, "_CONTROL_STATE_FILE", tmp_path / "control.json")
+    monkeypatch.setattr(audit_log, "_AUDIT_FILE", tmp_path / "audit.jsonl")
+    monkeypatch.setattr(audit_log, "_last_hash", None)
 
 
 def test_control_starts_running_and_entries_allowed() -> None:

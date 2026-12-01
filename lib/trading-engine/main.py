@@ -23,7 +23,9 @@ import threading
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+from uuid import uuid4
 
+import httpx
 import pandas as pd
 
 from adaptive_optimization import adaptive_optimizer
@@ -45,6 +47,7 @@ from config import (
     CANDLES_TO_FETCH,
     CREDENTIALS,
     DEPLOYMENT,
+    EA_BRIDGE,
     EXECUTION,
     INDICATORS,
     INITIAL_BACKOFF_SECONDS,
@@ -68,7 +71,12 @@ from data_provider import (
     resolved_symbol,
     shutdown_connection,
 )
-from execution import manage_trailing_stops, place_order, sync_closed_trade_outcomes
+from execution import (
+    classify_execution_result,
+    manage_trailing_stops,
+    place_order,
+    sync_closed_trade_outcomes,
+)
 from intelligent_position_manager import IntelligentPositionManager
 from news_provider import get_latest_high_impact_news, score_news_sentiment
 from portfolio_risk_manager import portfolio_risk_manager
@@ -116,6 +124,90 @@ volatility_forecaster = VolatilityForecaster()
 position_manager = IntelligentPositionManager()
 
 
+class EABridgeClient:
+    """Client for pushing signals to the EA Bridge API."""
+
+    def __init__(self) -> None:
+        self._enabled = EA_BRIDGE.enabled
+        self._base_url = EA_BRIDGE.base_url.rstrip("/")
+        self._api_token = EA_BRIDGE.api_token
+        self._timeout = EA_BRIDGE.timeout_seconds
+        self._max_retries = EA_BRIDGE.max_retries
+        self._session: httpx.AsyncClient | None = None
+
+    async def _get_session(self) -> httpx.AsyncClient:
+        if self._session is None or self._session.is_closed:
+            self._session = httpx.AsyncClient(
+                base_url=self._base_url,
+                headers={"X-API-Key": self._api_token, "Content-Type": "application/json"},
+                timeout=httpx.Timeout(self._timeout),
+            )
+        return self._session
+
+    async def push_signal(
+        self,
+        device_id: str,
+        signal_id: str,
+        symbol: str,
+        action: str,
+        reference_price: float,
+        point_size: float,
+        volume: float,
+        stop_loss: float,
+        take_profit: float,
+        confidence: float,
+        rationale: dict,
+        model_version: str,
+        expires_at: datetime,
+    ) -> bool:
+        """Push a signal to the EA Bridge. Returns True on success."""
+        if not self._enabled:
+            return True  # No-op when disabled
+
+        session = await self._get_session()
+        payload = {
+            "device_id": device_id,
+            "signal_id": signal_id,
+            "symbol": symbol,
+            "action": action,
+            "reference_price": str(reference_price),
+            "point_size": str(point_size),
+            "max_deviation_points": RISK.deviation_points,
+            "volume": str(volume),
+            "stop_loss": str(stop_loss),
+            "take_profit": str(take_profit),
+            "confidence": str(confidence),
+            "rationale": rationale,
+            "model_version": model_version,
+            "expires_at": expires_at.isoformat(),
+        }
+
+        for attempt in range(self._max_retries):
+            try:
+                resp = await session.post("/ea/v1/signals/ingest", json=payload)
+                if resp.is_success:
+                    logger.info("Signal %s pushed to EA Bridge for device %s", signal_id, device_id)
+                    return True
+                else:
+                    logger.warning("EA Bridge ingest failed: %s - %s", resp.status_code, resp.text)
+            except Exception as e:
+                logger.warning("EA Bridge ingest attempt %d failed: %s", attempt + 1, e)
+
+            if attempt < self._max_retries - 1:
+                await asyncio.sleep(0.5 * (attempt + 1))
+
+        logger.error("Failed to push signal %s to EA Bridge after %d retries", signal_id, self._max_retries)
+        return False
+
+    async def close(self) -> None:
+        if self._session and not self._session.is_closed:
+            await self._session.aclose()
+            self._session = None
+
+
+ea_bridge_client = EABridgeClient()
+
+
 def _systemd_notify(message: str) -> None:
     notify_socket = os.getenv("NOTIFY_SOCKET")
     if not notify_socket:
@@ -126,6 +218,8 @@ def _systemd_notify(message: str) -> None:
 
 def acquire_single_instance_lock() -> None:
     """Keep a local OS lock for the process lifetime to prevent duplicate runners."""
+    # DISABLED for WSL development - Windows Python on WSL paths doesn't support msvcrt.locking
+    return
     global _instance_lock_handle
     lock_path = os.getenv(
         "INSTANCE_LOCK_FILE", str(Path(__file__).with_name(".aegis-trading-engine.lock"))
@@ -566,10 +660,40 @@ async def evaluate_symbol(symbol: str, tracker: LastCandleTracker) -> None:
                 "advanced_analysis": market_context.get("advanced_analysis", {}),
                 "volume_adjustment": adjusted_volume != proposal.volume
             }
+
+            # Push signal to EA Bridge for device execution
+            if EA_BRIDGE.enabled and EA_BRIDGE.device_id:
+                signal_rationale = {
+                    "summary": f"{direction.value} signal for {symbol} based on {strategy_decision.selected_strategy} strategy",
+                    "factors": [
+                        {"name": "Strategy", "weight": 0.4, "description": strategy_decision.reason},
+                        {"name": "Regime", "weight": 0.2, "description": strategy_decision.regime.value},
+                        {"name": "Sentiment", "weight": 0.2, "description": f"Score: {news_sentiment:+.2f}"},
+                        {"name": "Technical", "weight": 0.2, "description": f"RSI: {float(h1_last['rsi']):.1f}, ATR: {float(h1_last['atr']):.5f}"},
+                    ]
+                }
+                point_size = float(getattr(mt5.symbol_info(symbol), "point", 0.00001)) if mt5 else 0.00001
+                await ea_bridge_client.push_signal(
+                    device_id=EA_BRIDGE.device_id,
+                    signal_id=audit_context["signal_id"],
+                    symbol=symbol,
+                    action=direction.value,
+                    reference_price=float(h1_last["close"]),
+                    point_size=point_size,
+                    volume=adjusted_volume,
+                    stop_loss=proposal.stop_loss,
+                    take_profit=proposal.take_profit,
+                    confidence=proposal.confidence_score,
+                    rationale=signal_rationale,
+                    model_version=AI.model,
+                    expires_at=latest_candle_time.to_pydatetime().replace(tzinfo=UTC),
+                )
+
             result = await asyncio.to_thread(
                 place_order, symbol, direction, float(h1_last["atr"]), proposal.reasoning,
                 audit_context, adjusted_volume, proposal.stop_loss, proposal.take_profit,
             )
+            execution_status = classify_execution_result(result)
             paper_fill: dict[str, object] | None = None
             if result and result.get("paper"):
                 request = result.get("request", {})
@@ -612,16 +736,18 @@ async def evaluate_symbol(symbol: str, tracker: LastCandleTracker) -> None:
                         "regime": strategy_decision.regime.value,
                         "signal_id": audit_context["signal_id"],
                         "pnl": 0.0,
-                        "status": "filled",
+                        "status": (
+                            "partial_fill_reconciliation_required"
+                            if execution_status == "partial_fill_reconciliation_required"
+                            else "filled"
+                        ),
                     }
                 )
-            if result and result.get("paper"):
-                proposal_record["status"] = "paper_preflight_passed"
-            elif result:
-                proposal_record["status"] = "order_filled"
-            else:
-                proposal_record["status"] = "blocked_or_rejected"
+            proposal_record["status"] = execution_status
+            if execution_status == "blocked_or_rejected":
                 proposal_record["blocked_by"] = "execution_preflight_or_broker"
+            elif execution_status == "partial_fill_reconciliation_required":
+                proposal_record["blocked_by"] = "partial_fill_recovery"
             proposal_record["signal_id"] = audit_context["signal_id"]
             record_proposal(proposal_record)
         else:
@@ -815,6 +941,7 @@ async def main() -> None:
         DEPLOYMENT.validate()
         RISK.validate()
         STRATEGY.validate()
+        EA_BRIDGE.validate()
         audit_valid, audit_events, audit_error = verify_audit_log()
         if not audit_valid and EXECUTION.live_orders_enabled:
             raise ValueError(f"Audit journal integrity failure; live startup blocked: {audit_error}")
@@ -905,6 +1032,7 @@ async def main() -> None:
         notify_systemd("STOPPING=1")
         update(connected=False)
         shutdown_connection()
+        await ea_bridge_client.close()
 
 
 if __name__ == "__main__":

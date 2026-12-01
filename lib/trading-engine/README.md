@@ -258,3 +258,24 @@ Supply the broker's triple-swap weekday and rollover hour in UTC. The resulting
 JSON is research evidence only; it is not a full-bot or MT5 Strategy Tester
 report. It omits LLM proposal sizing, portfolio checks, news, trailing
 management, and broker-specific order behavior.
+
+## Startup
+
+Set required environment variables (at minimum `API_TOKEN`), then launch manually:
+
+```bash
+export API_TOKEN="your-secret-token"
+python main.py
+```
+
+Health check (FastAPI):
+
+```bash
+curl -H "X-API-Key: $API_TOKEN" http://localhost:8000/api/health
+```
+
+Syntax check without running:
+
+```bash
+python -m py_compile main.py
+```
