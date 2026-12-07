@@ -28,3 +28,6 @@ mobile/ios/Flutter/.last_build_id
 .idea/
 *.iml
 *.log
+backend/prisma/dev.db
+.kilo/
+.vscode/
