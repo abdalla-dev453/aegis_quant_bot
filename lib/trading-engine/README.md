@@ -12,12 +12,28 @@ a durable local simulator; the simulator never calls `order_send`. See
 
 ## Setup
 
+### Python version
+
+Required: **Python 3.10–3.13**, preferably **3.12**. The `pandas_ta` dependency
+(used by `strategy.py`) is not compatible with Python 3.14+. A compatibility
+check in `compat.py` fails at import time on unsupported interpreters.
+
 ```bash
-# Run from lib/trading-engine in PowerShell; MetaTrader5 requires Windows.
-py -m venv .venv
-.venv\Scripts\python.exe -m pip install -r requirements.txt
-Copy-Item .env.example .env
+# From lib/trading-engine, create a venv with Python 3.12:
+python3.12 -m venv .venv
+
+# Activate:
+source .venv/bin/activate      # Linux/macOS
+# or:
+.venv\Scripts\activate         # Windows PowerShell
+
+# Install dependencies:
+pip install --upgrade pip
+pip install -r requirements.txt
 ```
+
+> **Do not** attempt `pip install` in this environment if it is offline or if
+> only Python 3.14 is available. The compatibility check will block import.
 
 1. Copy `.env.example` to a local environment file or export its values in
    the shell. Never commit real credentials or API tokens.

@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from compat import assert_supported_python
+
+assert_supported_python()
+
 import hmac
 import json
 import logging
@@ -36,6 +40,7 @@ from data_provider import (
     MT5ConnectionError,
     configure_runtime_credentials,
     ensure_connected,
+    get_open_orders,
     get_open_positions,
     get_rates,
     initialize_connection,
@@ -48,11 +53,13 @@ from data_provider import (
 from execution import (
     close_bot_positions,
     flatten_account_exposure,
+    cancel_account_pending_orders,
     execution_intents,
     reconcile_execution_intent,
     reset_max_drawdown_guard,
     risk_guard_status,
     reset_consecutive_loss_guard,
+    activate_emergency_kill,
 )
 from metrics import (
     API_LATENCY,
@@ -172,6 +179,14 @@ class RecoveryAcknowledgementPayload(BaseModel):
 
 class FlattenAccountPayload(BaseModel):
     confirmation: Literal["CLOSE ENTIRE ACCOUNT"]
+
+
+class EmergencyStopPayload(BaseModel):
+    """Payload for unified emergency stop - combines all stop controls."""
+    confirm: Literal["EMERGENCY STOP"] = Field(..., description="Must be exactly 'EMERGENCY STOP'")
+    close_positions: bool = Field(default=True, description="Whether to close all positions")
+    cancel_orders: bool = Field(default=True, description="Whether to cancel all pending orders")
+    activate_kill_switch: bool = Field(default=True, description="Whether to activate host kill switch")
 
 
 def _account() -> Any:
@@ -437,6 +452,30 @@ def save_credentials(payload: CredentialsPayload) -> dict[str, Any]:
         ) from exc
 
 
+@app.delete("/api/settings/credentials", dependencies=[Depends(protected_credentials)])
+def remove_credentials() -> dict[str, Any]:
+    """Remove runtime credentials and fall back to .env config."""
+    from data_provider import _runtime_credentials, _mt5_lock
+    
+    with _mt5_lock:
+        _runtime_credentials.clear()
+    
+    shutdown_connection()
+    try:
+        initialize_connection()
+        resolve_and_validate_symbols()
+        update(connected=True)
+        message = "Runtime credentials removed; fell back to .env config. MT5 connection re-established."
+    except MT5ConnectionError:
+        update(connected=False)
+        message = "Runtime credentials removed; fell back to .env config. MT5 connection failed with .env credentials."
+    
+    return {
+        "ok": True,
+        "message": message,
+    }
+
+
 @app.get("/api/account", dependencies=[Depends(protected)])
 def account() -> dict[str, Any]:
     try:
@@ -484,16 +523,6 @@ def account() -> dict[str, Any]:
         }
 
 
-@app.get("/api/positions", dependencies=[Depends(protected)])
-def positions() -> list[dict[str, Any]]:
-    try:
-        rows = _position_rows()
-    except MT5ConnectionError:
-        rows = []
-    POSITIONS_OPEN.set(len(rows))
-    return rows
-
-
 @app.post("/api/positions/close-all", dependencies=[Depends(protected_credentials)])
 def close_all_positions() -> dict[str, Any]:
     # Persist the entry pause before submitting any close requests so a
@@ -528,6 +557,75 @@ def flatten_account(payload: FlattenAccountPayload) -> dict[str, Any]:
         f"Full account flatten: closed {len(result['closed'])} positions, cancelled {len(result['cancelled_orders'])} pending orders; entries remain paused",
     )
     return {"ok": not failed, **result, "entries_paused": True}
+
+
+@app.post("/api/emergency-stop", dependencies=[Depends(protected_credentials)])
+def emergency_stop(payload: EmergencyStopPayload) -> dict[str, Any]:
+    """
+    Unified emergency stop: consolidates all stop controls into a single action.
+    - Sets control state to PAUSED
+    - Activates host kill switch (creates emergency.kill marker)
+    - Closes all bot-managed positions (or all positions if specified)
+    - Cancels all pending orders
+    """
+    # Validate confirmation phrase
+    if payload.confirm != "EMERGENCY STOP":
+        raise HTTPException(status_code=400, detail="Confirmation must be exactly 'EMERGENCY STOP'")
+
+    results = {
+        "control_paused": False,
+        "kill_switch_activated": False,
+        "positions_closed": [],
+        "positions_failed": [],
+        "orders_cancelled": [],
+        "orders_failed": [],
+        "entries_paused": True,
+    }
+
+    # 1. Set control to PAUSED (persists durably)
+    try:
+        set_control("PAUSED", "Operator activated emergency stop", "EMERGENCY_STOP")
+        results["control_paused"] = True
+    except OSError:
+        logger.critical("Could not durably record emergency stop pause; proceeding", exc_info=True)
+
+    # 2. Activate host kill switch (independent of dashboard/API)
+    if payload.activate_kill_switch:
+        try:
+            activate_emergency_kill("Operator activated emergency stop via API")
+            results["kill_switch_activated"] = True
+        except Exception as exc:
+            logger.error("Failed to activate host kill switch: %s", exc)
+
+    # 3. Close positions
+    if payload.close_positions:
+        try:
+            pos_result = close_bot_positions(magic=None if not payload.close_positions else RISK.magic_number)
+            results["positions_closed"] = pos_result.get("closed", [])
+            results["positions_failed"] = pos_result.get("failed", [])
+        except Exception as exc:
+            logger.error("Failed to close positions: %s", exc)
+            results["positions_failed"].append({"error": str(exc)})
+
+    # 4. Cancel pending orders
+    if payload.cancel_orders:
+        try:
+            order_result = cancel_account_pending_orders()
+            results["orders_cancelled"] = order_result.get("cancelled", [])
+            results["orders_failed"] = order_result.get("failed", [])
+        except Exception as exc:
+            logger.error("Failed to cancel orders: %s", exc)
+            results["orders_failed"].append({"error": str(exc)})
+
+    # Log comprehensive result
+    total_closed = len(results["positions_closed"])
+    total_failed = len(results["positions_failed"]) + len(results["orders_failed"])
+    add_log(
+        "ERROR" if total_failed else "WARN",
+        f"Emergency stop: closed {total_closed} positions, cancelled {len(results['orders_cancelled'])} orders, {total_failed} failures; entries paused",
+    )
+
+    return results
 
 
 @app.get("/api/risk", dependencies=[Depends(protected)])
@@ -668,9 +766,417 @@ def proposals() -> list[dict[str, Any]]:
     return read().get("proposals", [])
 
 
+# --- Live Trading Grid Endpoints ---
+
+class GridPosition(BaseModel):
+    ticket: int
+    position_id: int
+    symbol: str
+    side: str
+    volume: float
+    entry_price: float
+    current_price: float | None
+    stop_loss: float | None
+    take_profit: float | None
+    profit: float | None
+    swap: float
+    commission: float
+    net_profit: float | None
+    opened_at: str
+    magic_number: int
+    comment: str
+    owner: str
+    ai_signal: str | None
+    ai_confidence: float | None
+    strategy_version: str | None
+
+
+class GridOrder(BaseModel):
+    ticket: int
+    symbol: str
+    order_type: str
+    volume: float
+    price: float
+    stop_loss: float | None
+    take_profit: float | None
+    created_at: str
+    expires_at: str | None
+    magic_number: int
+    comment: str
+    owner: str
+
+
+class ConnectionInfo(BaseModel):
+    status: str
+    account_login: str | None
+    broker: str | None
+    server: str | None
+    mode: str
+    last_heartbeat_at: str | None
+    last_updated_at: str | None
+    data_age_seconds: int | None
+
+
+class AccountInfo(BaseModel):
+    balance: float | None
+    equity: float | None
+    margin: float | None
+    free_margin: float | None
+    margin_level: float | None
+    currency: str | None
+
+
+class GridSummary(BaseModel):
+    open_positions: int
+    pending_orders: int
+    total_volume: float
+    floating_profit: float | None
+    bot_positions: int
+    manual_positions: int
+
+
+class GridResponse(BaseModel):
+    connection: ConnectionInfo
+    account: AccountInfo
+    positions: list[GridPosition]
+    orders: list[GridOrder]
+    summary: GridSummary
+
+
+def _map_position(p: Any, magic_number: int) -> GridPosition:
+    """Map MT5 position to GridPosition schema."""
+    
+    # Handle both real MT5 position objects (with type attr) and MT5Position dataclass (with side attr)
+    if hasattr(p, "type"):
+        # Real MT5 position object
+        side = "buy" if p.type == mt5.POSITION_TYPE_BUY else "sell"
+    else:
+        # MT5Position dataclass
+        side = getattr(p, "side", "buy")
+    
+    current_price = float(getattr(p, "price_current", getattr(p, "current_price", 0.0)) or 0.0)
+    profit = float(getattr(p, "profit", 0.0) or 0.0)
+    swap = float(getattr(p, "swap", 0.0) or 0.0)
+    commission = float(getattr(p, "commission", 0.0) or 0.0)
+    net_profit = profit + swap + commission
+    
+    # Handle opened_at - real MT5 uses p.time (timestamp), MT5Position uses opened_at (datetime)
+    if hasattr(p, "time"):
+        opened_at = datetime.fromtimestamp(int(p.time), tz=timezone.utc).isoformat()
+    else:
+        opened_at = getattr(p, "opened_at", datetime.now(timezone.utc)).isoformat()
+    
+    # Handle magic number - real MT5 uses magic, MT5Position uses magic_number
+    magic = getattr(p, "magic", getattr(p, "magic_number", 0))
+    
+    # Determine owner based on magic number
+    owner = "bot" if magic == magic_number else "manual"
+    
+    # Handle stop_loss/take_profit - real MT5 uses sl/tp, dataclass uses stop_loss/take_profit
+    stop_loss = getattr(p, "sl", getattr(p, "stop_loss", None))
+    take_profit = getattr(p, "tp", getattr(p, "take_profit", None))
+    
+    return GridPosition(
+        ticket=int(p.ticket),
+        position_id=int(getattr(p, "identifier", getattr(p, "position_id", p.ticket))),
+        symbol=str(p.symbol),
+        side=side,
+        volume=float(p.volume),
+        entry_price=float(p.price_open) if hasattr(p, "price_open") else float(getattr(p, "entry_price", 0.0)),
+        current_price=current_price if current_price > 0 else None,
+        stop_loss=float(stop_loss) if stop_loss is not None else None,
+        take_profit=float(take_profit) if take_profit is not None else None,
+        profit=profit if profit != 0 else None,
+        swap=swap,
+        commission=commission,
+        net_profit=net_profit if net_profit != 0 else None,
+        opened_at=opened_at,
+        magic_number=int(magic),
+        comment=str(getattr(p, "comment", "")),
+        owner=owner,
+        ai_signal=None,  # Would need AI signal history to populate
+        ai_confidence=None,
+        strategy_version=None,
+    )
+
+
+def _map_order(o: Any, magic_number: int) -> GridOrder:
+    """Map MT5 order to GridOrder schema."""
+    # Handle magic number - real MT5 uses magic, MT5Order uses magic_number
+    magic = getattr(o, "magic", getattr(o, "magic_number", 0))
+    owner = "bot" if magic == magic_number else "manual"
+    
+    # Handle both real MT5 order objects (with type attr) and MT5Order dataclass (with order_type attr)
+    if hasattr(o, "type") and hasattr(mt5, "ORDER_TYPE_BUY_LIMIT"):
+        # Real MT5 order object
+        order_type_map = {
+            mt5.ORDER_TYPE_BUY_LIMIT: "buy_limit",
+            mt5.ORDER_TYPE_SELL_LIMIT: "sell_limit",
+            mt5.ORDER_TYPE_BUY_STOP: "buy_stop",
+            mt5.ORDER_TYPE_SELL_STOP: "sell_stop",
+        }
+        order_type = order_type_map.get(o.type, "unknown")
+    else:
+        # MT5Order dataclass
+        order_type = getattr(o, "order_type", "unknown")
+    
+    # Handle volume - real MT5 uses volume_initial, MT5Order uses volume
+    volume = float(getattr(o, "volume_initial", getattr(o, "volume", 0.0)))
+    
+    # Handle price - real MT5 uses price_open, MT5Order uses price
+    price = float(getattr(o, "price_open", getattr(o, "price", 0.0)))
+    
+    # Handle created_at - real MT5 uses time_setup, MT5Order uses created_at
+    if hasattr(o, "time_setup"):
+        created_at = datetime.fromtimestamp(int(o.time_setup), tz=timezone.utc).isoformat()
+    else:
+        created_at = getattr(o, "created_at", datetime.now(timezone.utc)).isoformat()
+    
+    # Handle expires_at - real MT5 uses time_expiration, MT5Order uses expires_at
+    if hasattr(o, "time_expiration") and o.time_expiration:
+        expires_at = datetime.fromtimestamp(int(o.time_expiration), tz=timezone.utc).isoformat()
+    else:
+        expires_at = getattr(o, "expires_at", None)
+        if expires_at and hasattr(expires_at, "isoformat"):
+            expires_at = expires_at.isoformat()
+    
+    return GridOrder(
+        ticket=int(o.ticket),
+        symbol=str(o.symbol),
+        order_type=order_type,
+        volume=volume,
+        price=price,
+        stop_loss=float(getattr(o, "sl", getattr(o, "stop_loss", None))) if getattr(o, "sl", getattr(o, "stop_loss", None)) is not None else None,
+        take_profit=float(getattr(o, "tp", getattr(o, "take_profit", None))) if getattr(o, "tp", getattr(o, "take_profit", None)) is not None else None,
+        created_at=created_at,
+        expires_at=expires_at,
+        magic_number=int(magic),
+        comment=str(getattr(o, "comment", "")),
+        owner=owner,
+    )
+
+
+def _get_connection_status() -> ConnectionInfo:
+    """Determine MT5 connection status and metadata."""
+    state = read()
+    connected = bool(state.get("connected"))
+    
+    now = datetime.now(timezone.utc)
+    last_heartbeat = state.get("last_heartbeat_at")
+    last_updated = state.get("last_updated_at")
+    
+    data_age = None
+    if last_updated:
+        try:
+            last_dt = datetime.fromisoformat(last_updated.replace("Z", "+00:00"))
+            data_age = int((now - last_dt).total_seconds())
+        except Exception:
+            pass
+    
+    if not connected:
+        return ConnectionInfo(
+            status="disconnected",
+            account_login=None,
+            broker=None,
+            server=None,
+            mode="unknown",
+            last_heartbeat_at=last_heartbeat,
+            last_updated_at=last_updated,
+            data_age_seconds=data_age,
+        )
+    
+    # Check if data is stale
+    if data_age is not None and data_age > 300:  # 5 minutes
+        status = "stale"
+    else:
+        # Verify we can actually reach MT5
+        try:
+            with mt5_operation_lock():
+                info = mt5.terminal_info()
+                if info is None or not info.connected:
+                    return ConnectionInfo(
+                        status="unverified",
+                        account_login=None,
+                        broker=None,
+                        server=None,
+                        mode="unknown",
+                        last_heartbeat_at=last_heartbeat,
+                        last_updated_at=last_updated,
+                        data_age_seconds=data_age,
+                    )
+        except Exception:
+            return ConnectionInfo(
+                status="unverified",
+                account_login=None,
+                broker=None,
+                server=None,
+                mode="unknown",
+                last_heartbeat_at=last_heartbeat,
+                last_updated_at=last_updated,
+                data_age_seconds=data_age,
+            )
+        status = "connected"
+    
+    # Get account info for connection details
+    account_login = None
+    broker = None
+    server = None
+    mode = "unknown"
+    try:
+        with mt5_operation_lock():
+            acct = mt5.account_info()
+            if acct:
+                account_login = str(acct.login)
+                server = str(acct.server)
+                broker = str(getattr(acct, "company", ""))
+                trade_mode = int(getattr(acct, "trade_mode", 0))
+                mode = "demo" if trade_mode == 0 else "live" if trade_mode == 2 else "unknown"
+    except Exception:
+        pass
+    
+    return ConnectionInfo(
+        status=status,
+        account_login=account_login,
+        broker=broker,
+        server=server,
+        mode=mode,
+        last_heartbeat_at=last_heartbeat,
+        last_updated_at=last_updated,
+        data_age_seconds=data_age,
+    )
+
+
+def _get_account_info() -> AccountInfo:
+    """Get account information from MT5."""
+    try:
+        with mt5_operation_lock():
+            acct = mt5.account_info()
+            if acct is None:
+                return AccountInfo(balance=None, equity=None, margin=None, free_margin=None, margin_level=None, currency=None)
+            return AccountInfo(
+                balance=float(acct.balance),
+                equity=float(acct.equity),
+                margin=float(acct.margin or 0.0),
+                free_margin=float(acct.margin_free or 0.0),
+                margin_level=float(acct.margin_level or 0.0),
+                currency=str(acct.currency),
+            )
+    except Exception:
+        return AccountInfo(balance=None, equity=None, margin=None, free_margin=None, margin_level=None, currency=None)
+
+
+@app.get("/api/grid", dependencies=[Depends(protected)], response_model=GridResponse)
+def grid() -> GridResponse:
+    """Return the complete live trading grid state."""
+    connection = _get_connection_status()
+    account = _get_account_info()
+    
+    positions: list[GridPosition] = []
+    orders: list[GridOrder] = []
+    floating_profit: float | None = None
+    bot_positions = 0
+    manual_positions = 0
+    total_volume = 0.0
+    
+    # Only fetch positions/orders if connected and not unverified
+    if connection.status in ("connected", "stale"):
+        try:
+            with mt5_operation_lock():
+                mt5_positions = mt5.positions_get()
+                mt5_orders = mt5.orders_get()
+            
+            if mt5_positions is not None:
+                for p in mt5_positions:
+                    pos = _map_position(p, RISK.magic_number)
+                    positions.append(pos)
+                    total_volume += pos.volume
+                    if pos.profit is not None:
+                        if floating_profit is None:
+                            floating_profit = 0.0
+                        floating_profit += pos.profit
+                    if pos.owner == "bot":
+                        bot_positions += 1
+                    else:
+                        manual_positions += 1
+            
+            if mt5_orders is not None:
+                for o in mt5_orders:
+                    ord_mapped = _map_order(o, RISK.magic_number)
+                    orders.append(ord_mapped)
+                    total_volume += ord_mapped.volume
+        except Exception:
+            logger.exception("Failed to fetch positions/orders for grid")
+            # Return what we have with connection status reflecting the issue
+            if connection.status == "connected":
+                connection = ConnectionInfo(
+                    status="unverified",
+                    account_login=connection.account_login,
+                    broker=connection.broker,
+                    server=connection.server,
+                    mode=connection.mode,
+                    last_heartbeat_at=connection.last_heartbeat_at,
+                    last_updated_at=connection.last_updated_at,
+                    data_age_seconds=connection.data_age_seconds,
+                )
+    
+    summary = GridSummary(
+        open_positions=len(positions),
+        pending_orders=len(orders),
+        total_volume=total_volume,
+        floating_profit=floating_profit,
+        bot_positions=bot_positions,
+        manual_positions=manual_positions,
+    )
+    
+    return GridResponse(
+        connection=connection,
+        account=account,
+        positions=positions,
+        orders=orders,
+        summary=summary,
+    )
+
+
+@app.get("/api/positions", dependencies=[Depends(protected)])
+def positions_grid() -> list[GridPosition]:
+    """Return open positions only (grid format)."""
+    connection = _get_connection_status()
+    
+    if connection.status not in ("connected", "stale"):
+        return []
+    
+    try:
+        with mt5_operation_lock():
+            mt5_positions = mt5.positions_get()
+        
+        if mt5_positions is None:
+            return []
+        
+        return [_map_position(p, RISK.magic_number) for p in mt5_positions]
+    except Exception:
+        logger.exception("Failed to fetch positions for grid")
+        return []
+
+
 @app.get("/api/orders", dependencies=[Depends(protected)])
-def orders() -> list[dict[str, Any]]:
-    return read().get("orders", [])
+def orders_grid() -> list[GridOrder]:
+    """Return pending orders only (grid format)."""
+    connection = _get_connection_status()
+    
+    if connection.status not in ("connected", "stale"):
+        return []
+    
+    try:
+        with mt5_operation_lock():
+            mt5_orders = mt5.orders_get()
+        
+        if mt5_orders is None:
+            return []
+        
+        return [_map_order(o, RISK.magic_number) for o in mt5_orders]
+    except Exception:
+        logger.exception("Failed to fetch orders for grid")
+        return []
 
 
 @app.get("/api/trade-analysis", dependencies=[Depends(protected)])
@@ -857,11 +1363,6 @@ def trades(
     return {"items": [], "total": 0, "page": page, "page_size": page_size, "total_pages": 0}
 
 
-@app.get("/api/trades/{ticket}")
-def trade_by_ticket(ticket: int) -> dict[str, Any]:
-    raise HTTPException(status_code=404, detail="Trade not found")
-
-
 @app.get("/api/trades/summary")
 def trades_summary() -> dict[str, Any]:
     return {
@@ -884,6 +1385,11 @@ def trades_summary() -> dict[str, Any]:
         "current_equity": 0.0,
         "last_updated_at": datetime.now(timezone.utc).isoformat(),
     }
+
+
+@app.get("/api/trades/{ticket}")
+def trade_by_ticket(ticket: int) -> dict[str, Any]:
+    raise HTTPException(status_code=404, detail="Trade not found")
 
 
 # ---------------------------------------------------------------------------

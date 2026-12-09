@@ -519,6 +519,26 @@ async def create_trade_report(
             existing.closed_at = payload.closed_at
         await session.commit()
         return {"accepted": True}
+    report = TradeReport(
+        user_id=device.user_id,
+        device_id=device.id,
+        signal_id=payload.signal_id,
+        external_order_id=payload.ticket,
+        symbol=payload.symbol,
+        side=payload.side.value,
+        volume=payload.volume,
+        entry_price=payload.execution_price,
+        exit_price=payload.exit_price,
+        slippage_points=payload.slippage_points,
+        commission=payload.commission,
+        swap=payload.swap,
+        realized_pnl=payload.profit,
+        opened_at=payload.opened_at,
+        closed_at=payload.closed_at,
+    )
+    session.add(report)
+    await session.commit()
+    return {"accepted": True}
 
 
 @router.post(

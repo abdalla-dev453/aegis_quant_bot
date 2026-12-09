@@ -1432,6 +1432,12 @@ def place_order(
         add_log("ERROR", f"Order rejected: {reason}")
         return None
 
+    signal_id = str((audit_context or {}).get("signal_id", ""))
+    # Gate test/demo signals: they must never trigger any order execution.
+    if (audit_context or {}).get("is_test_signal", False):
+        logger.error("Order blocked: test/demo signal_id %s cannot execute orders", signal_id)
+        return None
+
     if not EXECUTION.live_orders_enabled:
         logger.warning(
             "PAPER MODE: order_send suppressed for %s %s. Request details omitted from ledger.",
@@ -1445,7 +1451,6 @@ def place_order(
         add_log("WARN", f"Order blocked by pilot guard: {pilot_reason}")
         return None
 
-    signal_id = str((audit_context or {}).get("signal_id", ""))
     if len(signal_id) != 16 or any(char not in "0123456789abcdef" for char in signal_id):
         logger.error("Live order blocked: stable 16-character signal_id is required")
         return None

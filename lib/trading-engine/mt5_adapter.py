@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Optional, Protocol, runtime_checkable
+from typing import Any, Optional, Protocol, runtime_checkable
 
 
 @dataclass
@@ -22,6 +22,23 @@ class MT5Position:
     comment: str = ""
     current_price: float = 0.0
     profit: float = 0.0
+    swap: float = 0.0
+    commission: float = 0.0
+
+
+@dataclass
+class MT5Order:
+    ticket: int
+    symbol: str
+    order_type: str  # "buy_limit" | "sell_limit" | "buy_stop" | "sell_stop" | "unknown"
+    volume: float
+    price: float
+    stop_loss: float | None
+    take_profit: float | None
+    created_at: datetime
+    expires_at: datetime | None
+    magic_number: int
+    comment: str = ""
 
 
 @dataclass
@@ -49,6 +66,11 @@ class MT5Account:
     currency: str = "USD"
     login: int = 0
     server: str = ""
+    margin: float = 0.0
+    margin_free: float = 0.0
+    margin_level: float = 0.0
+    trade_mode: int = 0
+    leverage: int = 0
 
 
 @runtime_checkable
@@ -57,6 +79,7 @@ class MT5Client(Protocol):
     def shutdown(self) -> None: ...
     def account_info(self) -> MT5Account: ...
     def positions_get(self, symbol: str | None = None) -> list[MT5Position]: ...
+    def orders_get(self, symbol: str | None = None) -> list[MT5Order]: ...
     def history_deals_get(
         self, date_from: datetime, date_to: datetime, symbol: str | None = None
     ) -> list[MT5Deal]: ...
@@ -68,12 +91,14 @@ class FakeMT5Client:
     def __init__(
         self,
         positions: list[MT5Position] | None = None,
+        orders: list[MT5Order] | None = None,
         deals: list[MT5Deal] | None = None,
         account: MT5Account | None = None,
         available: bool = True,
         init_ok: bool = True,
     ) -> None:
         self._positions = list(positions or [])
+        self._orders = list(orders or [])
         self._deals = list(deals or [])
         self._account = account or MT5Account(balance=10000.0, equity=10000.0)
         self._available = available
@@ -89,6 +114,18 @@ class FakeMT5Client:
     def shutdown(self) -> None:
         self._initialized = False
 
+    def terminal_info(self) -> Any:
+        if not self._available or not self._initialized:
+            return None
+        
+        class TerminalInfo:
+            connected = True
+            name = "MetaTrader 5"
+            build = 4000
+            trade_allowed = True
+        
+        return TerminalInfo()
+
     def account_info(self) -> MT5Account:
         if not self._available or not self._initialized:
             raise RuntimeError("MT5 unavailable")
@@ -100,6 +137,14 @@ class FakeMT5Client:
         rows = self._positions
         if symbol is not None:
             rows = [p for p in rows if p.symbol == symbol]
+        return list(rows)
+
+    def orders_get(self, symbol: str | None = None) -> list[MT5Order]:
+        if not self._available or not self._initialized:
+            raise RuntimeError("MT5 unavailable")
+        rows = self._orders
+        if symbol is not None:
+            rows = [o for o in rows if o.symbol == symbol]
         return list(rows)
 
     def history_deals_get(
@@ -127,6 +172,9 @@ class RealMT5Client:
 
     def shutdown(self) -> None:
         self._mt5.shutdown()
+
+    def terminal_info(self) -> Any:
+        return self._mt5.terminal_info()
 
     def account_info(self) -> MT5Account:
         info = self._mt5.account_info()
@@ -161,6 +209,38 @@ class RealMT5Client:
                     comment=str(getattr(p, "comment", "")),
                     current_price=float(p.price_current),
                     profit=float(p.profit),
+                    swap=float(getattr(p, "swap", 0.0)),
+                    commission=float(getattr(p, "commission", 0.0)),
+                )
+            )
+        return out
+
+    def orders_get(self, symbol: str | None = None) -> list[MT5Order]:
+        orders = self._mt5.orders_get(symbol=symbol) if symbol else self._mt5.orders_get()
+        if orders is None:
+            return []
+        out: list[MT5Order] = []
+        for o in orders:
+            order_type_map = {
+                self._mt5.ORDER_TYPE_BUY_LIMIT: "buy_limit",
+                self._mt5.ORDER_TYPE_SELL_LIMIT: "sell_limit",
+                self._mt5.ORDER_TYPE_BUY_STOP: "buy_stop",
+                self._mt5.ORDER_TYPE_SELL_STOP: "sell_stop",
+            }
+            order_type = order_type_map.get(o.type, "unknown")
+            out.append(
+                MT5Order(
+                    ticket=int(o.ticket),
+                    symbol=str(o.symbol),
+                    order_type=order_type,
+                    volume=float(o.volume_initial),
+                    price=float(o.price_open),
+                    stop_loss=float(o.sl) if o.sl else None,
+                    take_profit=float(o.tp) if o.tp else None,
+                    created_at=datetime.fromtimestamp(int(o.time_setup), tz=timezone.utc),
+                    expires_at=datetime.fromtimestamp(int(o.time_expiration), tz=timezone.utc) if o.time_expiration else None,
+                    magic_number=int(o.magic),
+                    comment=str(getattr(o, "comment", "")),
                 )
             )
         return out

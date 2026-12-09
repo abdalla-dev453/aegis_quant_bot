@@ -240,7 +240,7 @@ def test_partial_close_pauses_new_entries_for_reconciliation(monkeypatch) -> Non
         TRADE_RETCODE_DONE=100,
         TRADE_RETCODE_DONE_PARTIAL=101,
         positions_get=lambda: [position],
-        symbol_info_tick=lambda _: SimpleNamespace(bid=1.1, ask=1.2),
+        symbol_info_tick=lambda _: SimpleNamespace(bid=1.10000, ask=1.10002),
         order_send=lambda _: SimpleNamespace(retcode=101, comment="partially closed"),
         last_error=lambda: "",
     ))
@@ -319,3 +319,63 @@ def test_consecutive_loss_guard(tmp_path, monkeypatch) -> None:
     assert not execution.check_consecutive_loss_guard()
     execution.record_trade_outcome(100.0)
     assert execution._consecutive_losses == 0
+
+
+def test_test_signal_blocked_from_live_execution(monkeypatch) -> None:
+    """Test/demo signals marked is_test_signal must not trigger live order execution."""
+    monkeypatch.setattr(execution, "mt5", SimpleNamespace(
+        POSITION_TYPE_BUY=0,
+        POSITION_TYPE_SELL=1,
+        ORDER_TYPE_BUY=0,
+        ORDER_TYPE_SELL=1,
+        TRADE_ACTION_DEAL=0,
+        ORDER_TIME_GTC=0,
+        ORDER_FILLING_IOC=0,
+        TRADE_RETCODE_DONE=0,
+        order_check=lambda _: SimpleNamespace(retcode=0, comment="ok"),
+        order_send=lambda _: SimpleNamespace(order=1, retcode=0, price=1.1, comment="ok"),
+        symbol_info_tick=lambda _: SimpleNamespace(bid=1.10000, ask=1.10002),
+        last_error=lambda: "",
+        account_info=lambda: SimpleNamespace(equity=10000, balance=10000, margin=100, margin_free=9900, margin_level=10000),
+        symbol_info=lambda _: SimpleNamespace(digits=5, volume_min=0.01, volume_max=100, trade_stops_level=10, trade_freeze_level=0, trade_mode=True),
+        positions_get=lambda: [],
+        orders_get=lambda: [],
+    ))
+    monkeypatch.setattr(execution, "ensure_connected", lambda: None)
+    monkeypatch.setattr(execution, "get_account_equity", lambda: 10000.0)
+    monkeypatch.setattr(execution, "get_open_positions", lambda **_: [])
+    monkeypatch.setattr(execution, "calculate_lot_size", lambda *a, **k: 0.1)
+    monkeypatch.setattr(execution, "calculate_sl_tp", lambda *a, **k: (1.099, 1.1031))
+    monkeypatch.setattr(execution, "check_daily_loss_guard", lambda: False)
+    monkeypatch.setattr(execution, "check_max_drawdown_guard", lambda: False)
+    monkeypatch.setattr(execution, "check_weekly_loss_guard", lambda: False)
+    monkeypatch.setattr(execution, "check_consecutive_loss_guard", lambda: False)
+    monkeypatch.setattr(execution, "check_max_trades_guard", lambda: False)
+    monkeypatch.setattr(execution, "_record_filled_trade", lambda: None)
+    monkeypatch.setattr(execution, "_record_fill_risk_or_halt", lambda *args: True)
+    monkeypatch.setattr(execution, "_get_symbol", lambda _: SimpleNamespace(
+        info=SimpleNamespace(digits=5, point=0.00001, volume_min=0.01, volume_max=100),
+        tick_size=0.00001,
+        tick_value=10.0,
+        step=0.01,
+        step_decimals=2,
+        min_stop_points=0.001,
+    ))
+    monkeypatch.setattr(data_provider, "validate_symbol_trade_constraints", lambda *_, **__: None)
+    monkeypatch.setattr(execution, "control_state", lambda: {"status": "RUNNING", "entriesAllowed": True})
+
+    # Test signal with is_test_signal=True should be blocked
+    result = execution.place_order(
+        "EURUSD", TradeDirection.BUY, 0.001, "test",
+        audit_context={"signal_id": "0123456789abcdef", "is_test_signal": True},
+        requested_stop_loss=1.099, requested_take_profit=1.1031,
+    )
+    assert result is None
+
+    # Live signal with is_test_signal=False or missing should proceed
+    result = execution.place_order(
+        "EURUSD", TradeDirection.BUY, 0.001, "live",
+        audit_context={"signal_id": "abcdef0123456789"},
+        requested_stop_loss=1.099, requested_take_profit=1.1031,
+    )
+    assert result is not None

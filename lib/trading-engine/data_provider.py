@@ -33,6 +33,7 @@ from config import (
     INITIAL_BACKOFF_SECONDS,
     MAX_BACKOFF_SECONDS,
     MAX_RECONNECT_ATTEMPTS,
+    RISK,
     TRADING_SYMBOLS,
 )
 
@@ -523,3 +524,16 @@ def get_open_positions(symbol: str | None = None, magic: int | None = None) -> l
     if magic is not None:
         positions = [p for p in positions if getattr(p, "magic", None) == magic]
     return list(positions)
+
+
+@mt5_serialized
+def get_open_orders(symbol: str | None = None, magic: int | None = None) -> list:
+    """Fetch pending orders from MT5."""
+    require_mt5_runtime()
+    ensure_connected()
+    orders = mt5.orders_get(symbol=symbol) if symbol else mt5.orders_get()
+    if orders is None:
+        return []
+    if magic is not None:
+        orders = [o for o in orders if getattr(o, "magic", None) == magic]
+    return list(orders)

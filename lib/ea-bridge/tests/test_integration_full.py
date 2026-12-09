@@ -40,7 +40,13 @@ password_hash = PasswordHash.recommended()
 async def test_app():
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     session_factory = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
-    redis = Redis.from_url("redis://127.0.0.1:6379/15", decode_responses=True)
+    redis = Redis.from_url("redis://127.0.0.1:6379/15", decode_responses=True, socket_connect_timeout=2, socket_timeout=2)
+
+    try:
+        await redis.ping()
+    except Exception:
+        await redis.aclose()
+        pytest.skip("Redis unavailable in test environment; integration test skipped.")
 
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
