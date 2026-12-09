@@ -3,9 +3,10 @@ plugins {
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
     id("dev.flutter.flutter-gradle-plugin")
 }
+import java.util.Properties
 
 val releaseSigningFile = rootProject.file("key.properties")
-val releaseSigningProperties = java.util.Properties().apply {
+val releaseSigningProperties = Properties().apply {
     if (releaseSigningFile.exists()) {
         releaseSigningFile.inputStream().use { load(it) }
     }
@@ -23,7 +24,7 @@ android {
 
     defaultConfig {
         // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
-        applicationId = "com.example.stockpesa"
+        applicationId = "com.stockpesa.app"
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
         minSdk = flutter.minSdkVersion
